@@ -278,5 +278,30 @@ class Ledger:
             ],
         )
 
+    def overdue_by_customer(self, as_of: date) -> pd.DataFrame:
+        """Return USD overdue invoice counts and amounts by customer.
+
+        Reject overdue non-USD invoices rather than combining currencies. This
+        is based on stored status, not a reconstruction of past status.
+        """
+        result = pd.read_sql_query(
+            """
+            SELECT customer, COUNT(*) AS open_invoices, SUM(amount) AS owed,
+                   SUM(CASE WHEN UPPER(currency) != 'USD' THEN 1 ELSE 0 END)
+                       AS non_usd_count
+            FROM invoices
+            WHERE status = 'unpaid' AND due_date < :as_of
+            GROUP BY customer
+            ORDER BY owed DESC, customer ASC
+            """,
+            self.conn,
+            params={"as_of": as_of.isoformat()},
+        )
+        if (result["non_usd_count"] > 0).any():
+            raise ValueError(
+                "cannot calculate overdue totals: non-USD invoices require conversion"
+            )
+        return result.drop(columns="non_usd_count")
+
     def close(self) -> None:
         self.conn.close()

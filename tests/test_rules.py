@@ -1,12 +1,13 @@
 import csv
 import logging
 import sqlite3
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 
 import pandas as pd
 import pytest
 
+from cashflow.forecast import overdue
 from cashflow.ledger import Ledger, load_csv
 from cashflow.models import CashItem, Expense, Invoice
 
@@ -331,3 +332,94 @@ def test_database_rejects_nonpositive_amounts(
     assert [item.get_amount() for item in ledger.open_items(date(2026, 11, 20))] == [
         6000, 3500,
     ]
+
+
+def test_overdue_by_customer_groups_unpaid_and_excludes_due_today_or_paid(ledger):
+    as_of = date(2026, 11, 20)
+    ledger.save_items([
+        Invoice("A1", "Harbor Co", 100, date(2026, 11, 1)),
+        Invoice("A2", "Harbor Co", 250, date(2026, 11, 19)),
+        Invoice("B1", "Lumen Labs", 500, date(2026, 10, 1)),
+        Invoice("C1", "Today", 1000, as_of),
+        Invoice("D1", "Future", 1000, date(2026, 11, 21)),
+        Invoice("A3", "Harbor Co", 1000, date(2026, 11, 1), status="paid"),
+        Expense("E1", "rent", 1000, date(2026, 11, 1)),
+    ])
+
+    result = ledger.overdue_by_customer(as_of)
+
+    assert list(result.columns) == ["customer", "open_invoices", "owed"]
+    assert result.to_dict("records") == [
+        {"customer": "Lumen Labs", "open_invoices": 1, "owed": 500},
+        {"customer": "Harbor Co", "open_invoices": 2, "owed": 350},
+    ]
+
+
+def test_overdue_by_customer_returns_empty_dataframe_with_expected_columns(ledger):
+    ledger.save_items([Invoice("I1", "Harbor Co", 100, date(2026, 11, 20))])
+
+    result = ledger.overdue_by_customer(date(2026, 11, 20))
+
+    assert result.empty
+    assert list(result.columns) == ["customer", "open_invoices", "owed"]
+
+
+def test_overdue_by_customer_rejects_foreign_currency_without_conversion(ledger):
+    ledger.save_items([
+        Invoice("USD", "Harbor Co", 100, date(2026, 11, 1)),
+        Invoice("EUR", "Harbor Co", 100, date(2026, 11, 1), currency="EUR"),
+    ])
+
+    with pytest.raises(ValueError, match="non-USD invoices require conversion"):
+        ledger.overdue_by_customer(date(2026, 11, 20))
+
+
+@pytest.mark.parametrize(
+    "offset, expected_overdue",
+    [(-1, True), (0, False), (1, False)],
+)
+def test_overdue_boundary_yesterday_today_tomorrow(ledger, offset, expected_overdue):
+    as_of = date(2026, 11, 20)
+    ledger.save_items([Invoice("I1", "Harbor Co", 100, as_of + timedelta(days=offset))])
+
+    result = overdue(ledger.invoices_df(), as_of)
+
+    assert (len(result) == 1) is expected_overdue
+    if expected_overdue:
+        assert result.iloc[0]["days_overdue"] == 1
+        assert result.iloc[0]["bucket"] == "1-30"
+
+
+def test_overdue_aging_boundaries_sort_and_exclude_paid(ledger):
+    as_of = date(2026, 11, 20)
+    ledger.save_items([
+        Invoice(f"I{days}", "Harbor Co", 100, as_of - timedelta(days=days))
+        for days in (30, 31, 60, 61)
+    ] + [
+        Invoice("PAID", "Harbor Co", 500, as_of - timedelta(days=90), status="paid"),
+    ])
+    invoices = ledger.invoices_df()
+    original = invoices.copy(deep=True)
+
+    result = overdue(invoices, as_of)
+
+    assert result["invoice_id"].tolist() == ["I61", "I60", "I31", "I30"]
+    assert result["days_overdue"].tolist() == [61, 60, 31, 30]
+    assert result["bucket"].tolist() == ["61+", "31-60", "31-60", "1-30"]
+    pd.testing.assert_frame_equal(invoices, original)
+
+
+def test_overdue_empty_ledger_returns_expected_columns(ledger):
+    invoices = ledger.invoices_df()
+
+    result = overdue(invoices, date(2026, 11, 20))
+
+    assert result.empty
+    assert list(result.columns) == list(invoices.columns) + ["days_overdue", "bucket"]
+
+
+def test_overdue_rejects_missing_due_date_instead_of_silently_excluding_it():
+    invoices = pd.DataFrame({"status": ["unpaid"], "due_date": [None]})
+
+    with pytest.raises(ValueError, match="valid due dates"):
+        overdue(invoices, date(2026, 11, 20))
