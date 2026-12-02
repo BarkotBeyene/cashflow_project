@@ -1,0 +1,4 @@
+expense_id,category,amount,due_date,status,description
+EXP-001,rent,3500,2026-11-25,unpaid,Office rent (day 5)
+EXP-002,payroll,7500,2026-12-05,unpaid,Payroll (day 15)
+EXP-003,supplier,2000,2026-12-18,unpaid,Print supplier (day 28)

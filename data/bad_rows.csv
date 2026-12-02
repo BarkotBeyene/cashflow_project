@@ -1,0 +1,6 @@
+invoice_id,customer,amount,currency,issue_date,due_date,status,paid_date,expected_payment_date
+INV-101,Harbor Co,1200,USD,2026-11-01,2026-12-01,unpaid,,
+INV-102,Lumen Labs,900,USD,2026-11-01,,unpaid,,
+INV-103,Lumen Labs,abc,USD,2026-11-01,2026-12-01,unpaid,,
+INV-104,Pine & Co,-500,USD,2026-11-01,2026-12-01,unpaid,,
+INV-101,Harbor Co,700,USD,2026-11-02,2026-12-02,unpaid,,

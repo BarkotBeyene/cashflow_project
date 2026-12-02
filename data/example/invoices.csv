@@ -1,0 +1,2 @@
+invoice_id,customer,amount,currency,issue_date,due_date,status,paid_date,expected_payment_date
+INV-001,Harbor Co,6000,USD,2026-11-08,2026-12-08,unpaid,,2026-12-08
