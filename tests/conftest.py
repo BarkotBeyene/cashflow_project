@@ -1,3 +1,4 @@
+import logging
 from collections.abc import Iterator
 from datetime import date
 
@@ -5,6 +6,19 @@ import pytest
 
 from cashflow.ledger import Ledger
 from cashflow.models import Expense, Invoice
+
+
+@pytest.fixture
+def restore_logging():
+    root = logging.getLogger()
+    original_handlers = list(root.handlers)
+    original_level = root.level
+    yield
+    for handler in list(root.handlers):
+        if handler not in original_handlers:
+            root.removeHandler(handler)
+            handler.close()
+    root.setLevel(original_level)
 
 
 @pytest.fixture

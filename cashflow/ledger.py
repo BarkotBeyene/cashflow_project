@@ -303,5 +303,12 @@ class Ledger:
             )
         return result.drop(columns="non_usd_count")
 
+    def is_empty(self) -> bool:
+        """Return whether both tables lack records, including paid items."""
+        row = self.conn.execute(
+            "SELECT EXISTS(SELECT 1 FROM invoices) OR EXISTS(SELECT 1 FROM expenses)"
+        ).fetchone()
+        return not bool(row[0])
+
     def close(self) -> None:
         self.conn.close()

@@ -1,0 +1,11 @@
+invoice_id,customer,amount,currency,issue_date,due_date,status,paid_date,expected_payment_date
+DEMO-HIST-001,Cedar Studio,1000,USD,2026-09-01,2026-10-01,paid,2026-10-11,
+DEMO-HIST-002,Cedar Studio,1500,USD,2026-09-10,2026-10-10,paid,2026-10-24,
+DEMO-HISTORY,Cedar Studio,2000,USD,2026-10-26,2026-11-25,unpaid,,
+DEMO-NEW,Spruce Market,1600,USD,2026-10-29,2026-11-28,unpaid,,
+DEMO-PROMISE,Cedar Studio,1800,USD,2026-10-25,2026-11-24,unpaid,,2026-12-02
+DEMO-AGE-10,Cedar Studio,800,USD,2026-10-11,2026-11-10,unpaid,,
+DEMO-AGE-45,Juniper Print,1200,USD,2026-09-06,2026-10-06,unpaid,,
+DEMO-AGE-75,Maple Workshop,600,USD,2026-08-07,2026-09-06,unpaid,,
+DEMO-TODAY,Spruce Market,900,USD,2026-10-21,2026-11-20,unpaid,,
+DEMO-BEYOND,Birch Supply,2500,USD,2026-11-01,2026-12-21,unpaid,,2026-12-28

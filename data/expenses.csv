@@ -1,0 +1,6 @@
+expense_id,category,amount,due_date,status,description
+DEMO-EXP-OVERDUE,utilities,700,2026-11-18,unpaid,Past-due fictional utility bill
+DEMO-EXP-TODAY,supplier,300,2026-11-20,unpaid,Fictional supplier payment due on the demo as-of date
+DEMO-EXP-RENT,rent,1500,2026-11-25,unpaid,Fictional studio rent
+DEMO-EXP-PAYROLL,payroll,3500,2026-12-05,unpaid,Fictional payroll
+DEMO-EXP-BEYOND,insurance,500,2026-12-22,unpaid,Fictional insurance payment beyond the horizon
