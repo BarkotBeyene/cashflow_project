@@ -1,11 +1,13 @@
-"""CSV validation and SQLite persistence for invoices and expenses."""
+"""CSV validation and SQLite persistence for cash items and exchange rates."""
 
 import csv
 import logging
 import math
 import sqlite3
 from collections.abc import Iterable
-from datetime import date
+from dataclasses import dataclass
+from datetime import date, datetime, timezone
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 import pandas as pd
@@ -14,6 +16,8 @@ from cashflow.models import CashItem, Expense, Invoice
 
 
 logger = logging.getLogger(__name__)
+
+SUPPORTED_CURRENCIES = ("USD", "EUR", "GBP")
 
 INVOICE_COLUMNS = (
     "invoice_id", "customer", "amount", "currency", "issue_date", "due_date",
@@ -43,7 +47,69 @@ CREATE TABLE IF NOT EXISTS expenses (
     status TEXT NOT NULL CHECK (status IN ('paid', 'unpaid')),
     description TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS exchange_rates (
+    source_currency TEXT NOT NULL CHECK (source_currency IN ('USD', 'EUR', 'GBP')),
+    target_currency TEXT NOT NULL CHECK (target_currency = 'USD'),
+    effective_date TEXT NOT NULL,
+    rate_to_usd TEXT NOT NULL CHECK (positive_decimal(rate_to_usd)),
+    provider TEXT NOT NULL CHECK (length(trim(provider)) > 0 AND provider = trim(provider)),
+    retrieved_at TEXT NOT NULL,
+    PRIMARY KEY (source_currency, target_currency, effective_date, provider)
+);
 """
+
+
+def _positive_decimal(value: object) -> int:
+    """SQLite CHECK predicate that validates decimal text without float coercion."""
+    if not isinstance(value, str):
+        return 0
+    try:
+        rate = Decimal(value)
+    except InvalidOperation:
+        return 0
+    return int(rate.is_finite() and rate > 0)
+
+
+def _validate_rate_key(
+    source_currency: str, target_currency: str, provider: str,
+) -> None:
+    if source_currency not in SUPPORTED_CURRENCIES or target_currency != "USD":
+        raise ValueError("exchange rates require a USD, EUR, or GBP source and USD target")
+    if not isinstance(provider, str) or not provider.strip() or provider != provider.strip():
+        raise ValueError("provider must be non-empty text without surrounding whitespace")
+
+
+def _validate_rate_date(value: date, name: str) -> None:
+    if not isinstance(value, date) or isinstance(value, datetime):
+        raise ValueError(f"{name} must be a Python date")
+
+
+@dataclass(frozen=True)
+class ExchangeRate:
+    """One published observation; rate_to_usd is USD per source-currency unit."""
+
+    source_currency: str
+    target_currency: str
+    effective_date: date
+    rate_to_usd: Decimal
+    provider: str
+    retrieved_at: datetime
+
+    def __post_init__(self) -> None:
+        _validate_rate_key(self.source_currency, self.target_currency, self.provider)
+        _validate_rate_date(self.effective_date, "effective_date")
+        if (
+            not isinstance(self.rate_to_usd, Decimal)
+            or not _positive_decimal(str(self.rate_to_usd))
+        ):
+            raise ValueError("rate_to_usd must be a finite positive Decimal")
+        if self.source_currency == "USD" and self.rate_to_usd != 1:
+            raise ValueError("USD rate_to_usd must equal 1")
+        if (
+            not isinstance(self.retrieved_at, datetime)
+            or self.retrieved_at.utcoffset() is None
+        ):
+            raise ValueError("retrieved_at must be a timezone-aware datetime")
 
 
 def _required(row: dict[str, str], field: str) -> str:
@@ -80,8 +146,11 @@ def _make_item(row: dict[str, str], kind: str) -> CashItem:
 
     customer = _required(row, "customer")
     currency = _required(row, "currency").upper()
-    if currency != "USD":
-        raise ValueError(f"unsupported currency {currency}; only USD is supported")
+    if currency not in SUPPORTED_CURRENCIES:
+        raise ValueError(
+            f"unsupported currency {currency}; supported currencies: "
+            f"{', '.join(SUPPORTED_CURRENCIES)}"
+        )
     issue = _parse_date(_required(row, "issue_date"), "issue_date")
     paid = _parse_date(row["paid_date"], "paid_date") if row["paid_date"] else None
     expected = (
@@ -111,7 +180,9 @@ def load_csv(path: str | Path, kind: str) -> tuple[list[CashItem], list[str]]:
     All columns in INVOICE_COLUMNS or EXPENSE_COLUMNS must be present. Values
     are stripped of surrounding whitespace. Invoice paid/expected dates and
     expense descriptions may be blank; all other schema values are required.
-    Dates use YYYY-MM-DD. Currency is normalized to uppercase and must be USD.
+    Dates use YYYY-MM-DD. Invoice currency is normalized to uppercase and must
+    be USD, EUR, or GBP; expenses remain USD. Amounts stay in their original
+    currency. Loading makes no HTTP requests and requires no exchange rates.
     Paid invoices require a paid date; unpaid invoices must leave it blank.
 
     Duplicate IDs are rejected only after an earlier row was accepted.
@@ -172,6 +243,7 @@ class Ledger:
         self.conn = sqlite3.connect(db_path)
         self.conn.row_factory = sqlite3.Row
         try:
+            self.conn.create_function("positive_decimal", 1, _positive_decimal, deterministic=True)
             self.conn.executescript(SCHEMA)
         except sqlite3.Error:
             self.conn.close()
@@ -222,6 +294,80 @@ class Ledger:
                     )
                 else:
                     raise TypeError("save_items accepts only Invoice or Expense objects")
+
+    def save_exchange_rates(self, rates: Iterable[ExchangeRate]) -> None:
+        """Atomically upsert observations, preserving exact decimal text.
+
+        The key is currency pair, effective date, and provider. Saving the same
+        key updates its rate and retrieval time; any batch failure rolls back
+        both updates and new observations. Retrieval timestamps are stored in UTC.
+        """
+        with self.conn:
+            for rate in rates:
+                if not isinstance(rate, ExchangeRate):
+                    raise TypeError("save_exchange_rates accepts only ExchangeRate objects")
+                self.conn.execute(
+                    """
+                    INSERT INTO exchange_rates (
+                        source_currency, target_currency, effective_date,
+                        rate_to_usd, provider, retrieved_at
+                    ) VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT (source_currency, target_currency, effective_date, provider)
+                    DO UPDATE SET rate_to_usd = excluded.rate_to_usd,
+                                  retrieved_at = excluded.retrieved_at
+                    """,
+                    (
+                        rate.source_currency, rate.target_currency,
+                        rate.effective_date.isoformat(), str(rate.rate_to_usd),
+                        rate.provider,
+                        rate.retrieved_at.astimezone(timezone.utc).isoformat(),
+                    ),
+                )
+
+    def read_exchange_rates(
+        self,
+        source_currency: str,
+        target_currency: str,
+        provider: str,
+        start_date: date,
+        end_date: date,
+    ) -> list[ExchangeRate]:
+        """Read one provider/pair in an inclusive range, newest effective date first.
+
+        Missing observations return an empty list. Eligibility, fetching, and
+        fallback decisions belong to the caller; no HTTP requests are made here.
+        Invalid stored observations raise rather than becoming usable cache.
+        """
+        _validate_rate_key(source_currency, target_currency, provider)
+        _validate_rate_date(start_date, "start_date")
+        _validate_rate_date(end_date, "end_date")
+        if start_date > end_date:
+            raise ValueError("start_date cannot follow end_date")
+        rows = self.conn.execute(
+            """
+            SELECT source_currency, target_currency, effective_date,
+                   rate_to_usd, provider, retrieved_at
+            FROM exchange_rates
+            WHERE source_currency = ? AND target_currency = ? AND provider = ?
+                  AND effective_date BETWEEN ? AND ?
+            ORDER BY effective_date DESC
+            """,
+            (
+                source_currency, target_currency, provider,
+                start_date.isoformat(), end_date.isoformat(),
+            ),
+        )
+        return [
+            ExchangeRate(
+                source_currency=row["source_currency"],
+                target_currency=row["target_currency"],
+                effective_date=date.fromisoformat(row["effective_date"]),
+                rate_to_usd=Decimal(row["rate_to_usd"]),
+                provider=row["provider"],
+                retrieved_at=datetime.fromisoformat(row["retrieved_at"]),
+            )
+            for row in rows
+        ]
 
     def open_items(self, as_of: date) -> list[CashItem]:
         """Return all unpaid items, including past-due and future obligations.

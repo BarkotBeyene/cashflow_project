@@ -12,7 +12,9 @@ import altair as alt
 import pandas as pd
 import streamlit as st
 
-from cashflow.controller import ForecastResult, run
+from cashflow.controller import (
+    ForecastResult, InvoiceConversion, item_disclosures, rate_descriptions, run,
+)
 from cashflow.ledger import Ledger, load_csv
 from cashflow.logging_config import configure_logging
 from cashflow.models import CashItem
@@ -25,17 +27,24 @@ def _display_date(value: date | None) -> str:
     return value.isoformat() if value is not None else "None within forecast"
 
 
-def _show_items(title: str, items: Iterable[CashItem]) -> None:
+def _show_items(
+    title: str, items: Iterable[CashItem], conversions: dict[str, InvoiceConversion],
+) -> None:
     st.subheader(title)
-    rows = [
-        {
-            "ID": item.get_id(),
-            "Type": type(item).__name__,
-            "Amount (USD)": item.get_amount(),
-            "Due date": item.get_due_date().isoformat(),
+    disclosures = item_disclosures(items, conversions)
+    show_original = any(row.original_currency.strip().upper() != "USD" for row in disclosures)
+    rows: list[dict[str, str | float]] = []
+    for disclosure in disclosures:
+        row: dict[str, str | float] = {
+            "ID": disclosure.item_id,
+            "Type": disclosure.item_type,
+            "Amount (USD)": disclosure.amount_usd,
+            "Due date": disclosure.due_date.isoformat(),
         }
-        for item in items
-    ]
+        if show_original:
+            row["Original amount"] = disclosure.original_amount
+            row["Original currency"] = disclosure.original_currency
+        rows.append(row)
     if rows:
         st.dataframe(pd.DataFrame(rows), hide_index=True)
     else:
@@ -43,6 +52,26 @@ def _show_items(title: str, items: Iterable[CashItem]) -> None:
 
 
 def _show_result(result: ForecastResult) -> None:
+    st.subheader("Applied exchange rates")
+    mode = (
+        "offline (HTTP disabled)" if result["offline"] else
+        "online (refresh requested)" if result["refresh_rates"] else "online (cache-first)"
+    )
+    st.caption(
+        f"Reporting currency: {result['reporting_currency']} | Rate mode: {mode} | "
+        f"Rate snapshot as-of: {result['as_of'].isoformat()}"
+    )
+    st.caption(
+        "Rates are USD per source unit. USD uses exactly 1 without HTTP. "
+        "Baseline, selected scenario, overdue totals, and disclosures share this snapshot."
+    )
+    descriptions = rate_descriptions(result["rate_snapshot"])
+    for description in descriptions:
+        st.text(description)
+    if not descriptions:
+        st.caption("No invoice conversion rates required; cash and expenses are USD.")
+    for warning in result["warnings"]:
+        st.warning(warning)
     st.subheader(f"Selected scenario (delay {result['delay']} days)")
     st.caption(
         f"As of {result['as_of'].isoformat()} | horizon {result['days']} days "
@@ -120,7 +149,9 @@ def _show_result(result: ForecastResult) -> None:
     st.subheader("Overdue invoice aging")
     st.caption(
         "Unpaid invoices due before as-of; due today is not overdue. Aging and "
-        "customer totals use stored status, not historical status reconstruction."
+        "customer totals use stored status, not historical status reconstruction. "
+        "FX aging shows original_amount/original_currency alongside amount_usd; "
+        "customer totals always aggregate USD equivalents."
     )
     st.dataframe(result["overdue_invoices"], hide_index=True)
     st.subheader("Overdue totals by customer (USD)")
@@ -129,13 +160,19 @@ def _show_result(result: ForecastResult) -> None:
     st.header("Selected-scenario disclosures")
     st.caption(
         "Membership reflects the selected history setting and receipt delay. "
-        "Amounts below are positive face values; expenses are outflows. Due dates "
-        "are contractual, not scenario receipt dates."
+        "USD amounts are converted equivalents; original invoice face values retain "
+        "their currency labels. Expenses remain USD outflows shown as positive face "
+        "values. Due dates are contractual, not scenario receipt dates."
     )
-    _show_items("Before-window receipts (excluded)", result["before_window"])
-    _show_items("Beyond-window items (excluded)", result["beyond_window"])
+    _show_items(
+        "Before-window receipts (excluded)", result["before_window"], result["invoice_conversions"],
+    )
+    _show_items(
+        "Beyond-window items (excluded)", result["beyond_window"], result["invoice_conversions"],
+    )
     _show_items(
         "Overdue expenses (already included on day 0)", result["overdue_expenses"],
+        result["invoice_conversions"],
     )
     st.caption("Disclosed overdue expenses must not be subtracted a second time.")
 
@@ -149,7 +186,7 @@ def main() -> None:
         st.error(f"Unable to configure logging: {exc}")
         return
 
-    st.caption("USD only. Initial controls match the fictional November 20, 2026 demo.")
+    st.caption("Reports in USD. Initial controls match the fictional November 20, 2026 demo.")
     with st.sidebar:
         st.header("Forecast inputs")
         db_path = st.text_input("Database path", value="cashflow.db", key="db_path")
@@ -161,6 +198,15 @@ def main() -> None:
         )
         delay = st.slider("Receipt delay (days)", 0, 30, value=0, key="delay")
         use_history = st.toggle("Use payment history", value=True, key="use_history")
+        st.header("Exchange rates")
+        offline = st.toggle(
+            "Offline mode", value=False, key="offline",
+            help="Never attempt HTTP. Foreign invoices require cached rates no more than seven days old.",
+        )
+        refresh_rates = st.button(
+            "Refresh exchange rates", key="refresh_rates", disabled=offline,
+            help="Fetch once for this run. Later input changes reuse eligible saved rates.",
+        )
 
     if not db_path.strip():
         st.error("Enter a database path.")
@@ -201,6 +247,7 @@ def main() -> None:
             result = run(
                 ledger, float(cash), as_of, days=int(days), delay=delay,
                 use_history=use_history,
+                offline=offline, refresh_rates=refresh_rates,
             )
     except (OSError, UnicodeError, csv.Error, ValueError, sqlite3.Error,
             pd.errors.DatabaseError) as exc:

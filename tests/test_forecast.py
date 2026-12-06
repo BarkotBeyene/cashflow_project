@@ -44,7 +44,7 @@ def test_expected_date_is_used_and_paid_items_are_excluded():
         expected_date=date(2026, 11, 25),
     )
     paid_invoice = Invoice(
-        "INV-2", "Customer", 200, date(2026, 11, 25), status="paid"
+        "INV-2", "Customer", 200, date(2026, 11, 25), status="paid", currency="EUR",
     )
     paid_expense = Expense("EXP-1", "rent", 300, date(2026, 11, 25), status="paid")
 
@@ -54,6 +54,17 @@ def test_expected_date_is_used_and_paid_items_are_excluded():
 
     assert events == [(7, 100, invoice)]
     assert invoice.cash_date() == date(2026, 11, 25)
+
+
+@pytest.mark.parametrize("currency", ["EUR", "GBP"])
+def test_forecast_rejects_unconverted_foreign_receipts(currency):
+    invoice = Invoice("FX", "Fictional Customer", 100, date(2026, 11, 21), currency=currency)
+
+    with pytest.raises(ValueError, match="non-USD invoices require conversion"):
+        daily_forecast(1000, [invoice], date(2026, 11, 20))
+
+    assert invoice.get_amount() == 100
+    assert invoice.currency == currency
 
 
 def test_no_items_produces_no_events():

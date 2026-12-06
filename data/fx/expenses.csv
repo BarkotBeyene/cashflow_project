@@ -1,0 +1,2 @@
+expense_id,category,amount,due_date,status,description
+FX-EXP-001,supplier,50,2026-12-05,unpaid,Fictional USD supplier payment

@@ -3,9 +3,11 @@ import sqlite3
 from contextlib import closing
 from datetime import date
 from pathlib import Path
+from unittest.mock import Mock
 
 import pandas as pd
 import pytest
+import requests
 from streamlit.testing.v1 import AppTest
 
 from cashflow.controller import run
@@ -43,7 +45,7 @@ def test_demo_import_and_all_controls_use_shared_controller(app, tmp_path):
     assert not app.exception
     assert app.success[0].value == "Imported 10 invoices and 5 expenses."
     assert not app.info
-    assert not app.button
+    assert not any(button.key == "import_demo" for button in app.button)
     assert _metrics(app)["Ending cash"] == "USD 7,900.00"
 
     app.number_input(key="cash").set_value(6000.0)
@@ -92,8 +94,8 @@ def test_reruns_and_new_sessions_do_not_reimport_or_replace_data(app, tmp_path, 
 
     assert not app.exception
     assert not restarted.exception
-    assert not app.button
-    assert not restarted.button
+    assert not any(button.key == "import_demo" for button in app.button)
+    assert not any(button.key == "import_demo" for button in restarted.button)
     assert _metrics(restarted)["Ending cash"] == "USD 8,077.00"
     with closing(Ledger(tmp_path / "cashflow.db")) as ledger:
         pd.testing.assert_frame_equal(ledger.invoices_df(), original)
@@ -115,7 +117,7 @@ def test_paid_only_data_is_not_treated_as_an_empty_database(app, tmp_path, kind)
     app.run()
 
     assert not app.exception
-    assert not app.button
+    assert not any(button.key == "import_demo" for button in app.button)
     assert _metrics(app)["Ending cash"] == "USD 5,000.00"
 
 
@@ -284,3 +286,131 @@ def test_aging_totals_and_disclosures_use_controller_results(app, tmp_path):
         ]
     assert any("already included on day 0" in heading.value for heading in app.subheader)
     assert app.dataframe[0].value.loc[0, "outflow"] == 1000
+
+
+def test_fx_aging_and_disclosures_distinguish_native_values_from_usd(
+    app, fx_report_db, monkeypatch,
+):
+    request = Mock(side_effect=AssertionError("saved rates must avoid HTTP"))
+    monkeypatch.setattr("requests.sessions.Session.request", request)
+    app.text_input(key="db_path").set_value(str(fx_report_db))
+    app.number_input(key="cash").set_value(1000.0)
+    app.toggle(key="use_history").set_value(False)
+    app.toggle(key="offline").set_value(True)
+
+    app.run()
+
+    assert not app.exception
+    assert _metrics(app)["Ending cash"] == "USD 1,000.00"
+    aging = app.dataframe[2].value
+    assert aging["original_currency"].tolist() == ["EUR", "USD"]
+    assert aging["original_amount"].tolist() == [100, 10]
+    assert aging["amount_usd"].tolist() == [110, 10]
+    assert app.dataframe[3].value["owed"].tolist() == [120]
+    before = app.dataframe[4].value
+    assert before["Original currency"].tolist() == ["EUR", "USD"]
+    assert before["Original amount"].tolist() == [100, 10]
+    assert before["Amount (USD)"].tolist() == [110, 10]
+    beyond = app.dataframe[5].value
+    assert beyond["Type"].tolist() == ["Invoice", "Expense"]
+    assert beyond["ID"].tolist() == ["FX-FUTURE", "FX-FUTURE"]
+    assert beyond["Original currency"].tolist() == ["GBP", "USD"]
+    assert beyond["Original amount"].tolist() == [80, 50]
+    assert beyond["Amount (USD)"].tolist() == [100, 50]
+    with closing(Ledger(fx_report_db)) as ledger:
+        assert ledger.invoices_df()["currency"].tolist() == ["GBP", "EUR", "USD"]
+        assert ledger.invoices_df()["amount"].tolist() == [80, 100, 10]
+    request.assert_not_called()
+
+
+def test_dashboard_fetches_once_then_reuses_rates_for_sliders_and_offline_restart(
+    app, fx_report_db, fx_rate_request,
+):
+    with closing(Ledger(fx_report_db)) as ledger:
+        with ledger.conn:
+            ledger.conn.execute("DELETE FROM exchange_rates")
+    app.text_input(key="db_path").set_value(str(fx_report_db))
+    app.number_input(key="cash").set_value(1000.0)
+    app.toggle(key="use_history").set_value(False)
+    app.run()
+
+    assert not app.exception
+    assert not app.error
+    assert fx_rate_request.call_count == 2
+    assert _metrics(app)["Ending cash"] == "USD 1,000.00"
+    descriptions = "\n".join(item.value for item in app.text)
+    assert (
+        "EUR/USD: 1 EUR = USD 1.100000000000000001 | Effective: 2026-11-19 | "
+        "Provider: Frankfurter v2 / ECB | Source: network | Retrieved (UTC): "
+    ) in descriptions
+    assert any("Rate snapshot as-of: 2026-11-20" in item.value for item in app.caption)
+
+    app.slider(key="delay").set_value(14).run()
+    assert not app.exception
+    assert not app.error
+    assert fx_rate_request.call_count == 2
+    assert "Source: cache" in "\n".join(item.value for item in app.text)
+    restarted = AppTest.from_file(str(DASHBOARD), default_timeout=10).run()
+    restarted.text_input(key="db_path").set_value(str(fx_report_db))
+    restarted.toggle(key="offline").set_value(True)
+    restarted.run()
+    assert not restarted.exception
+    assert not restarted.error
+    assert restarted.metric
+    assert fx_rate_request.call_count == 2
+    assert any("Rate mode: offline (HTTP disabled)" in item.value for item in restarted.caption)
+    assert restarted.button(key="refresh_rates").disabled
+
+
+def test_dashboard_refresh_warns_on_older_cache_and_is_not_repeated_by_slider(
+    app, fx_report_db, monkeypatch,
+):
+    with closing(Ledger(fx_report_db)) as ledger:
+        with ledger.conn:
+            ledger.conn.execute(
+                "UPDATE exchange_rates SET effective_date = '2026-11-19' "
+                "WHERE source_currency = 'EUR'",
+            )
+    request = Mock(side_effect=requests.ConnectionError("forced rate failure"))
+    monkeypatch.setattr("requests.sessions.Session.request", request)
+    app.text_input(key="db_path").set_value(str(fx_report_db)).run()
+    assert not app.exception
+    request.assert_not_called()
+
+    app.button(key="refresh_rates").click().run()
+    assert not app.exception
+    assert not app.error
+    assert app.metric
+    assert request.call_count == 2
+    assert any(
+        "using cached EUR/USD rate effective 2026-11-19" in warning.value
+        and "age 1 calendar days" in warning.value
+        for warning in app.warning
+    )
+    assert any("Source: cache" in item.value for item in app.text)
+
+    app.slider(key="delay").set_value(14).run()
+    assert not app.exception
+    assert not app.error
+    assert request.call_count == 2
+    assert not any("fetch failed" in warning.value for warning in app.warning)
+
+
+def test_dashboard_offline_missing_rate_removes_previous_report_without_http(
+    app, fx_report_db, monkeypatch,
+):
+    request = Mock(side_effect=AssertionError("offline must never attempt HTTP"))
+    monkeypatch.setattr("requests.sessions.Session.request", request)
+    app.text_input(key="db_path").set_value(str(fx_report_db)).run()
+    assert app.metric
+    with closing(Ledger(fx_report_db)) as ledger:
+        with ledger.conn:
+            ledger.conn.execute("DELETE FROM exchange_rates WHERE source_currency = 'EUR'")
+
+    app.toggle(key="offline").set_value(True).run()
+    assert not app.exception
+    assert "Offline mode: no eligible EUR/USD rate in cache" in app.error[0].value
+    assert not app.metric
+    assert not app.dataframe
+    assert not app.text
+    request.assert_not_called()

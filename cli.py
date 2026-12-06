@@ -10,8 +10,11 @@ from datetime import date
 
 import pandas as pd
 
-from cashflow.controller import ForecastResult, run
-from cashflow.forecast import ForecastSummary, overdue
+from cashflow.controller import (
+    ForecastResult, InvoiceConversion, OverdueResult, item_disclosures,
+    overdue_report, rate_descriptions, run,
+)
+from cashflow.forecast import ForecastSummary
 from cashflow.ledger import Ledger, load_csv
 from cashflow.logging_config import configure_logging
 from cashflow.models import CashItem
@@ -48,6 +51,15 @@ def _parser() -> argparse.ArgumentParser:
     forecast.add_argument("--days", type=int, default=30, help="Horizon, including day 0")
     forecast.add_argument("--delay", type=int, default=0, help="Additional receipt delay")
     forecast.add_argument("--no-history", action="store_true", help="Use stored dates only")
+    for report in (aging, forecast):
+        report.add_argument(
+            "--offline", action="store_true",
+            help="Use eligible cached rates only; never attempt HTTP",
+        )
+        report.add_argument(
+            "--refresh-rates", action="store_true",
+            help="Fetch rates even when cached; ignored in offline mode",
+        )
     return parser
 
 
@@ -71,12 +83,36 @@ def _print_summary(title: str, result: ForecastSummary) -> None:
     )
 
 
-def _print_items(title: str, items: list[CashItem]) -> None:
+def _print_items(
+    title: str, items: list[CashItem], conversions: dict[str, InvoiceConversion],
+) -> None:
     print(f"\n{title}")
     if not items:
         print("None")
-    for item in items:
-        print(f"{item.get_id()}: USD {item.signed_amount():,.2f}")
+    for row in item_disclosures(items, conversions):
+        if row.original_currency.strip().upper() != "USD":
+            print(
+                f"{row.item_id}: {row.original_currency} {row.original_amount:,.2f} "
+                f"(USD {row.signed_amount_usd:,.2f})"
+            )
+        else:
+            print(f"{row.item_id}: USD {row.signed_amount_usd:,.2f}")
+
+
+def _print_rates(result: OverdueResult) -> None:
+    mode = (
+        "offline (HTTP disabled)" if result["offline"] else
+        "online (refresh requested)" if result["refresh_rates"] else "online (cache-first)"
+    )
+    print(f"Reporting currency: {result['reporting_currency']} | Rate mode: {mode}")
+    print(f"Rate snapshot as-of: {result['as_of'].isoformat()} (USD per source unit)")
+    descriptions = rate_descriptions(result["rate_snapshot"])
+    for description in descriptions:
+        print(description)
+    if not descriptions:
+        print("No invoice conversion rates required; cash and expenses are USD.")
+    for warning in result["warnings"]:
+        print(f"Warning: {warning}")
 
 
 def _print_forecast(result: ForecastResult) -> None:
@@ -86,15 +122,21 @@ def _print_forecast(result: ForecastResult) -> None:
         f"horizon {result['days']} days (inclusive) | delay {result['delay']} days | "
         f"history {history}"
     )
+    _print_rates(result)
     _print_summary("Selected scenario", result["summary"])
     _print_summary("Baseline (delay 0, same history setting)", result["baseline_summary"])
     _print_table("Daily forecast (USD)", result["forecast"])
     _print_table("Overdue invoices", result["overdue_invoices"])
     _print_table("Overdue totals by customer (USD)", result["overdue_by_customer"])
-    _print_items("Before-window receipts (excluded)", result["before_window"])
-    _print_items("Beyond-window items (excluded)", result["beyond_window"])
     _print_items(
-        "Overdue expenses (already included on day 0)", list(result["overdue_expenses"])
+        "Before-window receipts (excluded)", result["before_window"], result["invoice_conversions"],
+    )
+    _print_items(
+        "Beyond-window items (excluded)", result["beyond_window"], result["invoice_conversions"],
+    )
+    _print_items(
+        "Overdue expenses (already included on day 0)", list(result["overdue_expenses"]),
+        result["invoice_conversions"],
     )
 
 
@@ -134,15 +176,19 @@ def main(argv: list[str] | None = None) -> int:
         else:
             with closing(Ledger(args.db)) as ledger:
                 if args.command == "overdue":
-                    aging = overdue(ledger.invoices_df(), args.as_of)
-                    totals = ledger.overdue_by_customer(args.as_of)
-                    print(f"Overdue invoices as of {args.as_of.isoformat()} (USD)")
-                    _print_table("Invoice aging", aging)
-                    _print_table("Totals by customer (USD)", totals)
+                    result = overdue_report(
+                        ledger, args.as_of, offline=args.offline,
+                        refresh_rates=args.refresh_rates,
+                    )
+                    print(f"Overdue invoices as of {args.as_of.isoformat()} (reporting currency USD)")
+                    _print_rates(result)
+                    _print_table("Invoice aging", result["overdue_invoices"])
+                    _print_table("Totals by customer (USD)", result["overdue_by_customer"])
                 else:
                     result = run(
                         ledger, args.cash, args.as_of, days=args.days,
                         delay=args.delay, use_history=not args.no_history,
+                        offline=args.offline, refresh_rates=args.refresh_rates,
                     )
                     _print_forecast(result)
     except (OSError, UnicodeError, csv.Error, ValueError, sqlite3.Error,

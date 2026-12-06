@@ -1,14 +1,18 @@
 import csv
 import logging
 import sqlite3
-from datetime import date, timedelta
+from contextlib import closing
+from dataclasses import replace
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
 from pathlib import Path
+from unittest.mock import Mock
 
 import pandas as pd
 import pytest
 
 from cashflow.forecast import overdue
-from cashflow.ledger import Ledger, load_csv
+from cashflow.ledger import ExchangeRate, Ledger, load_csv
 from cashflow.models import CashItem, Expense, Invoice
 
 
@@ -79,7 +83,7 @@ def test_bad_rows_produce_exactly_four_returned_and_logged_warnings(caplog):
         ({"amount": "NaN"}, "finite"),
         ({"amount": "inf"}, "finite"),
         ({"status": "pending"}, "status"),
-        ({"currency": "EUR"}, "only USD"),
+        ({"currency": "JPY"}, "unsupported currency"),
         ({"due_date": "20261208"}, "YYYY-MM-DD"),
         ({"due_date": "2026-02-30"}, "YYYY-MM-DD"),
         ({"due_date": "2026-11-07"}, "due_date cannot precede"),
@@ -131,6 +135,78 @@ def test_paid_invoice_dates_and_whitespace_are_loaded(tmp_path, invoice_row):
     assert invoice.is_paid()
     assert invoice.paid_date == date(2026, 12, 10)
     assert invoice.expected_date is None
+
+
+def test_supported_currency_normalization_and_unsupported_warning(
+    tmp_path, invoice_row, caplog,
+):
+    path = tmp_path / "currencies.csv"
+    _write_invoices(path, [
+        {**invoice_row, "invoice_id": "EUR", "currency": " eUr ", "amount": "100.25"},
+        {**invoice_row, "invoice_id": "GBP", "currency": "gBp", "amount": "75.50"},
+        {**invoice_row, "invoice_id": "USD", "currency": "usd", "amount": "42"},
+        {**invoice_row, "invoice_id": "JPY", "currency": "jpy"},
+    ])
+
+    with caplog.at_level(logging.WARNING, logger="cashflow.ledger"):
+        items, warnings = load_csv(path, "invoice")
+
+    assert all(isinstance(item, Invoice) for item in items)
+    assert [(item.get_id(), item.get_amount()) for item in items] == [
+        ("EUR", 100.25), ("GBP", 75.5), ("USD", 42),
+    ]
+    assert [item.currency for item in items if isinstance(item, Invoice)] == ["EUR", "GBP", "USD"]
+    assert len(warnings) == 1
+    assert "row 5 (JPY)" in warnings[0]
+    assert "unsupported currency JPY" in warnings[0]
+    assert "USD, EUR, GBP" in warnings[0]
+    assert [record.getMessage() for record in caplog.records] == warnings
+
+
+@pytest.mark.usefixtures("restore_logging")
+def test_fictional_fx_cli_import_reloads_original_values_offline(
+    tmp_path, monkeypatch, capsys,
+):
+    import cli
+
+    monkeypatch.chdir(tmp_path)
+    request = Mock(side_effect=AssertionError("invoice imports must not request HTTP"))
+    monkeypatch.setattr("requests.sessions.Session.request", request)
+    path = tmp_path / "fx.db"
+
+    result = cli.main([
+        "--db", str(path), "import",
+        "--invoices", str(DATA / "fx/invoices.csv"),
+        "--expenses", str(DATA / "fx/expenses.csv"),
+    ])
+
+    assert result == 0
+    output = capsys.readouterr()
+    assert "Invoice import: 2 accepted, 0 rejected" in output.out
+    assert "Expense import: 1 accepted, 0 rejected" in output.out
+    assert not output.err
+    with closing(Ledger(path)) as reopened:
+        invoices = reopened.invoices_df()
+        assert invoices["currency"].tolist() == ["EUR", "GBP"]
+        assert invoices["amount"].tolist() == [100.25, 75.5]
+        items = reopened.open_items(date(2026, 11, 20))
+        euro, sterling, expense = items
+        assert isinstance(euro, Invoice)
+        assert isinstance(sterling, Invoice)
+        assert isinstance(expense, Expense)
+        assert euro.customer == "Fictional Euro Studio"
+        assert euro.issue_date == date(2026, 11, 1)
+        assert euro.get_due_date() == date(2026, 12, 8)
+        assert euro.expected_date == date(2026, 12, 9)
+        assert euro.paid_date is None
+        assert sterling.customer == "Fictional Sterling Supplies"
+        assert sterling.issue_date == date(2026, 11, 2)
+        assert sterling.get_due_date() == date(2026, 12, 10)
+        assert sterling.expected_date is None
+        assert sterling.paid_date is None
+        assert expense.get_amount() == 50
+        assert reopened.conn.execute("SELECT COUNT(*) FROM exchange_rates").fetchone()[0] == 0
+    request.assert_not_called()
 
 
 @pytest.mark.parametrize("kind", ["", "invoices", "other"])
@@ -332,6 +408,134 @@ def test_database_rejects_nonpositive_amounts(
     assert [item.get_amount() for item in ledger.open_items(date(2026, 11, 20))] == [
         6000, 3500,
     ]
+
+
+@pytest.fixture
+def exchange_rate():
+    return ExchangeRate(
+        "EUR", "USD", date(2026, 11, 20), Decimal("1.0991234567890123456789"),
+        "Frankfurter v2 / ECB",
+        datetime(2026, 12, 4, 19, 0, tzinfo=timezone(timedelta(hours=-5))),
+    )
+
+
+def test_exchange_rates_survive_reopen_and_upgrade_existing_database(
+    tmp_path, sample_invoice, sample_expense, exchange_rate
+):
+    path = tmp_path / "existing.db"
+    with closing(Ledger(path)) as ledger:
+        ledger.save_items([sample_invoice, sample_expense])
+        original_invoices = ledger.invoices_df()
+        # Recreate the pre-Day-4 database layout without the additive table.
+        with ledger.conn:
+            ledger.conn.execute("DROP TABLE exchange_rates")
+
+    with closing(Ledger(path)) as upgraded:
+        pd.testing.assert_frame_equal(upgraded.invoices_df(), original_invoices)
+        assert [item.get_amount() for item in upgraded.open_items(date(2026, 11, 20))] == [
+            6000, 3500,
+        ]
+        upgraded.save_exchange_rates([exchange_rate])
+
+    with closing(Ledger(path)) as reopened:
+        stored = reopened.read_exchange_rates(
+            "EUR", "USD", exchange_rate.provider, date(2026, 11, 20), date(2026, 11, 20),
+        )
+        assert stored == [exchange_rate]
+        assert str(stored[0].rate_to_usd) == "1.0991234567890123456789"
+        assert stored[0].retrieved_at.isoformat() == "2026-12-05T00:00:00+00:00"
+        pd.testing.assert_frame_equal(reopened.invoices_df(), original_invoices)
+
+
+def test_exchange_rate_upsert_and_bounded_reads_isolate_pair_and_provider(
+    ledger, exchange_rate
+):
+    older = replace(exchange_rate, effective_date=date(2026, 11, 13))
+    newer = replace(exchange_rate, effective_date=date(2026, 11, 21))
+    revised = replace(
+        exchange_rate, rate_to_usd=Decimal("1.10"),
+        retrieved_at=exchange_rate.retrieved_at + timedelta(hours=1),
+    )
+    ledger.save_exchange_rates([
+        exchange_rate, older, newer,
+        replace(exchange_rate, source_currency="GBP", rate_to_usd=Decimal("1.3125")),
+        replace(exchange_rate, provider="Other provider"),
+    ])
+    ledger.save_exchange_rates([revised])
+
+    assert ledger.read_exchange_rates(
+        "EUR", "USD", exchange_rate.provider, date(2026, 11, 13), date(2026, 11, 20),
+    ) == [revised, older]
+    assert ledger.conn.execute("SELECT COUNT(*) FROM exchange_rates").fetchone()[0] == 5
+    assert ledger.read_exchange_rates(
+        "EUR", "USD", exchange_rate.provider, date(2026, 11, 22), date(2026, 11, 23),
+    ) == []
+    with pytest.raises(ValueError, match="start_date"):
+        ledger.read_exchange_rates(
+            "EUR", "USD", exchange_rate.provider, date(2026, 11, 21), date(2026, 11, 20),
+        )
+
+
+def test_failed_exchange_rate_write_rolls_back_revisions_and_new_rows(
+    ledger, exchange_rate
+):
+    ledger.save_exchange_rates([exchange_rate])
+    ledger.conn.executescript("""
+        CREATE TRIGGER reject_gbp BEFORE INSERT ON exchange_rates
+        WHEN NEW.source_currency = 'GBP'
+        BEGIN SELECT RAISE(ABORT, 'forced cache write failure'); END;
+    """)
+
+    with pytest.raises(sqlite3.IntegrityError, match="forced cache write failure"):
+        ledger.save_exchange_rates([
+            replace(exchange_rate, rate_to_usd=Decimal("1.20")),
+            replace(exchange_rate, effective_date=date(2026, 11, 19)),
+            replace(exchange_rate, source_currency="GBP"),
+        ])
+
+    assert ledger.read_exchange_rates(
+        "EUR", "USD", exchange_rate.provider, date(2026, 11, 13), date(2026, 11, 20),
+    ) == [exchange_rate]
+    assert ledger.conn.execute("SELECT COUNT(*) FROM exchange_rates").fetchone()[0] == 1
+
+
+@pytest.mark.parametrize("rate_text", ["0", "-1", "NaN", "sNaN", "Infinity", "-Infinity", "bad"])
+def test_database_rejects_invalid_decimal_rates_without_corrupting_cache(
+    ledger, exchange_rate, rate_text
+):
+    ledger.save_exchange_rates([exchange_rate])
+
+    with pytest.raises(sqlite3.IntegrityError), ledger.conn:
+        ledger.conn.execute("UPDATE exchange_rates SET rate_to_usd = ?", (rate_text,))
+
+    assert ledger.read_exchange_rates(
+        "EUR", "USD", exchange_rate.provider, exchange_rate.effective_date,
+        exchange_rate.effective_date,
+    ) == [exchange_rate]
+
+
+@pytest.mark.parametrize(
+    "changes, reason",
+    [
+        ({"rate_to_usd": Decimal("NaN")}, "finite positive Decimal"),
+        ({"rate_to_usd": Decimal("0")}, "finite positive Decimal"),
+        ({"source_currency": "JPY"}, "source"),
+        ({"target_currency": "EUR"}, "target"),
+        ({"source_currency": "USD"}, "must equal 1"),
+        ({"provider": " "}, "provider"),
+        ({"effective_date": datetime(2026, 11, 20)}, "Python date"),
+        ({"retrieved_at": datetime(2026, 12, 4)}, "timezone-aware"),
+    ],
+)
+def test_exchange_rate_rejects_invalid_observation(exchange_rate, changes, reason):
+    with pytest.raises(ValueError, match=reason):
+        replace(exchange_rate, **changes)
+
+
+def test_exchange_rate_only_database_remains_empty_for_demo_import(ledger, exchange_rate):
+    ledger.save_exchange_rates([exchange_rate])
+
+    assert ledger.is_empty()
 
 
 def test_overdue_by_customer_groups_unpaid_and_excludes_due_today_or_paid(ledger):

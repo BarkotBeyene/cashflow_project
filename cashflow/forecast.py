@@ -22,7 +22,7 @@ from typing import TypedDict
 import numpy as np
 import pandas as pd
 
-from cashflow.models import CashItem, Expense
+from cashflow.models import CashItem, Expense, Invoice
 
 
 logger = logging.getLogger(__name__)
@@ -53,6 +53,8 @@ def _cash_days(
     for item in items:
         if item.is_paid():
             continue
+        if isinstance(item, Invoice) and item.currency.upper() != "USD":
+            raise ValueError("non-USD invoices require conversion before forecasting")
         amount = item.signed_amount()
         day = (item.cash_date() - as_of).days
         if amount > 0:
@@ -75,6 +77,7 @@ def daily_forecast(
     Out-of-window events are not included in the balances. Callers must also
     use the disclosure functions with the same items and inputs. Materialize
     a one-shot iterable first if it will be used for multiple calls.
+    Unpaid invoices must already be normalized to USD.
     """
     _validate_cash(cash)
     _validate_nonnegative_integer(days, "days")

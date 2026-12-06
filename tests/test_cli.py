@@ -1,13 +1,19 @@
 import sqlite3
 import subprocess
 import sys
+from contextlib import closing
 from datetime import date
+from decimal import Decimal
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
+import pandas as pd
+import requests
 from streamlit.testing.v1 import AppTest
 
 import cli
+from cashflow.controller import overdue_report, run
 from cashflow.ledger import Ledger
 
 
@@ -198,7 +204,7 @@ def test_cli_and_dashboard_render_same_persisted_forecast(
     app.run()
 
     assert not app.exception
-    assert not app.button
+    assert not any(button.key == "import_demo" for button in app.button)
     metrics = {metric.label: metric.value for metric in app.metric}
     selected, remainder = terminal.stdout.split("\nBaseline (delay 0", 1)
     assert f"Ending cash: {metrics['Ending cash']}" in selected
@@ -299,3 +305,235 @@ def test_owned_connections_close_on_success_and_operation_failure(
         output = capsys.readouterr().out
         assert "Ending cash" not in output
         assert "accepted" not in output
+
+
+@pytest.mark.parametrize("command", ["forecast", "overdue"])
+@pytest.mark.usefixtures("restore_logging")
+def test_fx_reports_show_original_amounts_and_shared_usd_totals_offline(
+    fx_report_db, tmp_path, monkeypatch, capsys, command,
+):
+    monkeypatch.chdir(tmp_path)
+    request = Mock(side_effect=AssertionError("saved rates must avoid HTTP"))
+    monkeypatch.setattr("requests.sessions.Session.request", request)
+    args = ["--db", str(fx_report_db), command, "--as-of", "2026-11-20"]
+    if command == "forecast":
+        args.extend(["--cash", "1000", "--no-history"])
+
+    assert cli.main(args) == 0
+    output = capsys.readouterr()
+    with closing(Ledger(fx_report_db)) as ledger:
+        expected = (
+            run(ledger, 1000, date(2026, 11, 20), use_history=False, offline=True)
+            if command == "forecast" else overdue_report(ledger, date(2026, 11, 20), offline=True)
+        )
+    title = "Overdue invoices" if command == "forecast" else "Invoice aging"
+    following = "Overdue totals by customer (USD)" if command == "forecast" else "Totals by customer (USD)"
+    aging_text = output.out.split(f"\n{title}\n", 1)[1].split(f"\n{following}\n", 1)[0].strip()
+    assert aging_text == expected["overdue_invoices"].to_string(
+        index=False, float_format=lambda value: f"{value:,.2f}",
+    ).strip()
+    totals_text = output.out.split(f"\n{following}\n", 1)[1].split("\nBefore-window", 1)[0].strip()
+    assert totals_text == expected["overdue_by_customer"].to_string(
+        index=False, float_format=lambda value: f"{value:,.2f}",
+    ).strip()
+    assert expected["overdue_by_customer"]["owed"].tolist() == [120]
+    if command == "forecast":
+        assert "FX-PAST: EUR 100.00 (USD 110.00)" in output.out
+        assert "FX-FUTURE: GBP 80.00 (USD 100.00)" in output.out
+        assert "FX-FUTURE: USD -50.00" in output.out
+        assert "Ending cash: USD 1,000.00" in output.out
+    assert not output.err
+    request.assert_not_called()
+
+
+@pytest.mark.usefixtures("restore_logging")
+def test_fx_overdue_rate_failure_does_not_print_partial_usd_totals(
+    fx_report_db, tmp_path, monkeypatch, capsys,
+):
+    monkeypatch.chdir(tmp_path)
+    with closing(Ledger(fx_report_db)) as ledger:
+        original = ledger.invoices_df()
+        with ledger.conn:
+            ledger.conn.execute("DELETE FROM exchange_rates WHERE source_currency = 'EUR'")
+    request = Mock(side_effect=requests.ConnectionError("forced rate failure"))
+    monkeypatch.setattr("requests.sessions.Session.request", request)
+
+    result = cli.main([
+        "--db", str(fx_report_db), "overdue", "--as-of", "2026-11-20",
+    ])
+
+    output = capsys.readouterr()
+    assert result == 1
+    assert not output.out
+    assert "no eligible cached rate" in output.err
+    with closing(Ledger(fx_report_db)) as reopened:
+        assert reopened.invoices_df().equals(original)
+    request.assert_called_once()
+
+
+@pytest.mark.parametrize("command", ["forecast", "overdue"])
+@pytest.mark.usefixtures("restore_logging")
+def test_fx_rate_provenance_survives_online_to_offline_reports(
+    fx_report_db, fx_rate_request, tmp_path, monkeypatch, capsys, command,
+):
+    monkeypatch.chdir(tmp_path)
+    with closing(Ledger(fx_report_db)) as ledger:
+        with ledger.conn:
+            ledger.conn.execute("DELETE FROM exchange_rates")
+    args = ["--db", str(fx_report_db), command, "--as-of", "2026-11-20"]
+    if command == "forecast":
+        args.extend(["--cash", "1000", "--no-history"])
+
+    assert cli.main(args) == 0
+    online = capsys.readouterr()
+    assert "Reporting currency: USD | Rate mode: online (cache-first)" in online.out
+    assert "Rate snapshot as-of: 2026-11-20" in online.out
+    rate_line = (
+        "EUR/USD: 1 EUR = USD 1.100000000000000001 | Effective: 2026-11-19 | "
+        "Provider: Frankfurter v2 / ECB | Source: network | Retrieved (UTC): "
+    )
+    assert rate_line in online.out
+    assert "USD/USD: 1 USD = USD 1" in online.out
+    identity = next(line for line in online.out.splitlines() if line.startswith("USD/USD:"))
+    assert "no HTTP" in identity
+    assert "Retrieved" not in identity
+    assert not online.err
+    expected_requests = 2 if command == "forecast" else 1
+    assert fx_rate_request.call_count == expected_requests
+
+    assert cli.main(args + ["--offline", "--refresh-rates"]) == 0
+    offline = capsys.readouterr()
+    assert "Rate mode: offline (HTTP disabled)" in offline.out
+    assert rate_line.replace("Source: network", "Source: cache") in offline.out
+    assert not offline.err
+    assert fx_rate_request.call_count == expected_requests
+
+
+@pytest.mark.parametrize("command", ["forecast", "overdue"])
+@pytest.mark.usefixtures("restore_logging")
+def test_explicit_offline_missing_rate_stops_cli_without_http(
+    fx_report_db, tmp_path, monkeypatch, capsys, command,
+):
+    monkeypatch.chdir(tmp_path)
+    with closing(Ledger(fx_report_db)) as ledger:
+        with ledger.conn:
+            ledger.conn.execute("DELETE FROM exchange_rates WHERE source_currency = 'EUR'")
+    request = Mock(side_effect=AssertionError("offline must never attempt HTTP"))
+    monkeypatch.setattr("requests.sessions.Session.request", request)
+    args = [
+        "--db", str(fx_report_db), command, "--as-of", "2026-11-20",
+        "--offline", "--refresh-rates",
+    ]
+    if command == "forecast":
+        args.extend(["--cash", "1000"])
+
+    assert cli.main(args) == 1
+    output = capsys.readouterr()
+    assert not output.out
+    assert "Offline mode: no eligible EUR/USD rate in cache" in output.err
+    request.assert_not_called()
+
+
+@pytest.mark.parametrize("command", ["forecast", "overdue"])
+@pytest.mark.usefixtures("restore_logging")
+def test_cli_refresh_discloses_older_cache_fallback(
+    fx_report_db, tmp_path, monkeypatch, capsys, command,
+):
+    monkeypatch.chdir(tmp_path)
+    with closing(Ledger(fx_report_db)) as ledger:
+        with ledger.conn:
+            ledger.conn.execute(
+                "UPDATE exchange_rates SET effective_date = '2026-11-19' "
+                "WHERE source_currency = 'EUR'",
+            )
+    request = Mock(side_effect=requests.ConnectionError("forced rate failure"))
+    monkeypatch.setattr("requests.sessions.Session.request", request)
+    args = [
+        "--db", str(fx_report_db), command, "--as-of", "2026-11-20", "--refresh-rates",
+    ]
+    if command == "forecast":
+        args.extend(["--cash", "1000", "--no-history"])
+
+    assert cli.main(args) == 0
+    output = capsys.readouterr()
+    assert "Rate mode: online (refresh requested)" in output.out
+    assert "EUR/USD: 1 EUR = USD 1.10 | Effective: 2026-11-19" in output.out
+    assert "Warning: Exchange-rate fetch failed; using cached EUR/USD rate effective 2026-11-19" in output.out
+    assert "age 1 calendar days" in output.out
+    assert "Source: cache" in output.out
+    assert "Exchange-rate fetch failed" in output.err
+    assert "120.00" in output.out
+    assert request.call_count == (2 if command == "forecast" else 1)
+
+
+@pytest.mark.parametrize("online_seed", [False, True])
+@pytest.mark.usefixtures("restore_logging")
+def test_exact_fx_cli_dashboard_parity_with_same_persisted_snapshot(
+    fx_calculation_db, fx_calculation_request, tmp_path, monkeypatch, capsys, online_seed,
+):
+    monkeypatch.chdir(tmp_path)
+    with closing(Ledger(fx_calculation_db)) as ledger:
+        original = ledger.invoices_df()
+        if online_seed:
+            with ledger.conn:
+                ledger.conn.execute("DELETE FROM exchange_rates")
+        seeded = run(
+            ledger, 1000, date(2026, 11, 20), use_history=False, offline=not online_seed,
+        )
+    assert seeded["summary"]["end"] == 1060
+    assert seeded["rate_snapshot"]["EUR"].origin == ("network" if online_seed else "cache")
+    assert seeded["rate_snapshot"]["EUR"].rate.rate_to_usd == Decimal("1.10")
+    assert fx_calculation_request.call_count == (1 if online_seed else 0)
+    fx_calculation_request.side_effect = AssertionError("both interfaces must reuse saved rates")
+    app = AppTest.from_file(str(ROOT / "dashboard.py"), default_timeout=10).run()
+    app.text_input(key="db_path").set_value(str(fx_calculation_db))
+    app.number_input(key="cash").set_value(1000.0)
+    app.toggle(key="use_history").set_value(False)
+    app.toggle(key="offline").set_value(True)
+    capsys.readouterr()
+
+    for delay, expected_end in ((0, 1060), (30, 950)):
+        assert cli.main([
+            "--db", str(fx_calculation_db), "forecast", "--as-of", "2026-11-20",
+            "--cash", "1000", "--days", "30", "--delay", str(delay),
+            "--no-history", "--offline",
+        ]) == 0
+        terminal = capsys.readouterr()
+        assert not terminal.err
+        app.slider(key="delay").set_value(delay).run()
+        assert not app.exception
+        assert not app.error
+        metrics = {metric.label: metric.value for metric in app.metric}
+        assert metrics["Ending cash"] == f"USD {expected_end:,.2f}"
+        selected, remainder = terminal.out.split("\nBaseline (delay 0", 1)
+        assert f"Ending cash: {metrics['Ending cash']}" in selected
+        assert "Ending cash: USD 1,060.00" in remainder.split("\nDaily forecast", 1)[0]
+        assert app.dataframe[1].value.iloc[0]["Ending cash (USD)"] == 1060
+        assert app.dataframe[2].value["amount_usd"].tolist() == [110]
+        assert app.dataframe[3].value["owed"].tolist() == [110]
+        for index, title, following in (
+            (0, "Daily forecast (USD)", "Overdue invoices"),
+            (2, "Overdue invoices", "Overdue totals by customer (USD)"),
+            (3, "Overdue totals by customer (USD)", "Before-window receipts (excluded)"),
+        ):
+            table = terminal.out.split(f"\n{title}\n", 1)[1].split(f"\n{following}\n", 1)[0].strip()
+            assert table == app.dataframe[index].value.to_string(
+                index=False, float_format=lambda value: f"{value:,.2f}",
+            ).strip()
+        descriptions = [item.value for item in app.text if item.value.startswith("EUR/USD:")]
+        assert len(descriptions) == 1
+        assert descriptions[0] in terminal.out
+        assert "Source: cache" in descriptions[0]
+        if delay == 30:
+            assert "FX-EUR: EUR 100.00 (USD 110.00)" in terminal.out
+            assert app.dataframe[4].value[[
+                "ID", "Original currency", "Original amount", "Amount (USD)",
+            ]].to_dict("records") == [{
+                "ID": "FX-EUR", "Original currency": "EUR",
+                "Original amount": 100, "Amount (USD)": 110,
+            }]
+        else:
+            assert terminal.out.split("\nBeyond-window items (excluded)\n", 1)[1].startswith("None")
+        with closing(Ledger(fx_calculation_db)) as reopened:
+            pd.testing.assert_frame_equal(reopened.invoices_df(), original)
+        assert fx_calculation_request.call_count == (1 if online_seed else 0)
