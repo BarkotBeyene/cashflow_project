@@ -231,6 +231,26 @@ def load_csv(path: str | Path, kind: str) -> tuple[list[CashItem], list[str]]:
     return items, warnings
 
 
+def _invoice_from_row(row: sqlite3.Row) -> Invoice:
+    return Invoice(
+        row["invoice_id"], row["customer"], row["amount"],
+        date.fromisoformat(row["due_date"]), status=row["status"],
+        currency=row["currency"],
+        issue_date=(
+            date.fromisoformat(row["issue_date"])
+            if row["issue_date"] is not None else None
+        ),
+        paid_date=(
+            date.fromisoformat(row["paid_date"])
+            if row["paid_date"] is not None else None
+        ),
+        expected_date=(
+            date.fromisoformat(row["expected_payment_date"])
+            if row["expected_payment_date"] is not None else None
+        ),
+    )
+
+
 class Ledger:
     """Persist cash items; callers must close the ledger when finished.
 
@@ -239,12 +259,20 @@ class Ledger:
     rollback. Dates are stored as ISO text, with absent optional dates as NULL.
     """
 
-    def __init__(self, db_path: str | Path = "cashflow.db") -> None:
-        self.conn = sqlite3.connect(db_path)
+    def __init__(
+        self, db_path: str | Path = "cashflow.db", *, read_only: bool = False,
+    ) -> None:
+        """Read-only connections require an existing database and skip schema setup."""
+        if read_only:
+            uri = Path(db_path).expanduser().resolve().as_uri() + "?mode=ro"
+            self.conn = sqlite3.connect(uri, uri=True)
+        else:
+            self.conn = sqlite3.connect(db_path)
         self.conn.row_factory = sqlite3.Row
         try:
             self.conn.create_function("positive_decimal", 1, _positive_decimal, deterministic=True)
-            self.conn.executescript(SCHEMA)
+            if not read_only:
+                self.conn.executescript(SCHEMA)
         except sqlite3.Error:
             self.conn.close()
             raise
@@ -369,6 +397,14 @@ class Ledger:
             for row in rows
         ]
 
+    def get_invoice(self, invoice_id: str) -> Invoice | None:
+        """Load original invoice details, including paid records; None means not found."""
+        row = self.conn.execute(
+            "SELECT * FROM invoices WHERE invoice_id = ?",
+            (invoice_id,),
+        ).fetchone()
+        return _invoice_from_row(row) if row is not None else None
+
     def open_items(self, as_of: date) -> list[CashItem]:
         """Return all unpaid items, including past-due and future obligations.
 
@@ -381,25 +417,7 @@ class Ledger:
             ("unpaid",),
         )
         for row in invoices:
-            items.append(
-                Invoice(
-                    row["invoice_id"], row["customer"], row["amount"],
-                    date.fromisoformat(row["due_date"]), status=row["status"],
-                    currency=row["currency"],
-                    issue_date=(
-                        date.fromisoformat(row["issue_date"])
-                        if row["issue_date"] is not None else None
-                    ),
-                    paid_date=(
-                        date.fromisoformat(row["paid_date"])
-                        if row["paid_date"] is not None else None
-                    ),
-                    expected_date=(
-                        date.fromisoformat(row["expected_payment_date"])
-                        if row["expected_payment_date"] is not None else None
-                    ),
-                )
-            )
+            items.append(_invoice_from_row(row))
         expenses = self.conn.execute(
             "SELECT * FROM expenses WHERE status = ? ORDER BY expense_id",
             ("unpaid",),

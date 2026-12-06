@@ -13,8 +13,10 @@ import requests
 from streamlit.testing.v1 import AppTest
 
 import cli
+from cashflow.assistant import DRAFT_NOTICE, draft_reminder
 from cashflow.controller import overdue_report, run
 from cashflow.ledger import Ledger
+from cashflow.models import Expense, Invoice
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -131,6 +133,9 @@ def test_fatal_second_file_error_does_not_save_first_file(tmp_path):
         ("overdue", "--as-of", "20261120"),
         ("forecast", "--as-of", "2026-11-20"),
         ("forecast", "--as-of", "2026-11-20", "--cash", "abc"),
+        ("reminder", "--as-of", "2026-11-20"),
+        ("reminder", "--invoice-id", "INV-1"),
+        ("reminder", "--invoice-id", "INV-1", "--as-of", "2026-02-30"),
     ],
 )
 def test_usage_errors_exit_with_two(tmp_path, args):
@@ -213,7 +218,9 @@ def test_cli_and_dashboard_render_same_persisted_forecast(
     ) in selected
     assert f"First negative date: {metrics['First negative date']}" in selected
     baseline_text = remainder.split("\nDaily forecast (USD)\n", 1)[0]
-    baseline = app.dataframe[1].value.iloc[0]
+    app.radio(key="destination").set_value("Scenario Lab").run()
+    assert not app.exception
+    baseline = app.dataframe[0].value.iloc[0]
     assert f"Ending cash: USD {baseline['Ending cash (USD)']:,.2f}" in baseline_text
     assert (
         f"Minimum cash: USD {baseline['Minimum cash (USD)']:,.2f} "
@@ -221,11 +228,13 @@ def test_cli_and_dashboard_render_same_persisted_forecast(
     ) in baseline_text
     assert f"First negative date: {baseline['First negative date']}" in baseline_text
 
-    for index, title, following in (
-        (0, "Daily forecast (USD)", "Overdue invoices"),
-        (2, "Overdue invoices", "Overdue totals by customer (USD)"),
-        (3, "Overdue totals by customer (USD)", "Before-window receipts (excluded)"),
+    for destination, index, title, following in (
+        ("Report Details", 0, "Daily forecast (USD)", "Overdue invoices"),
+        ("Receivables", 0, "Overdue invoices", "Overdue totals by customer (USD)"),
+        ("Receivables", 1, "Overdue totals by customer (USD)", "Before-window receipts (excluded)"),
     ):
+        app.radio(key="destination").set_value(destination).run()
+        assert not app.exception
         table = terminal.stdout.split(f"\n{title}\n", 1)[1].split(
             f"\n{following}\n", 1
         )[0].strip()
@@ -268,34 +277,43 @@ def test_logging_setup_failure_is_visible_before_database_is_opened(tmp_path):
     assert not db.exists()
 
 
-@pytest.mark.parametrize("command", ["import", "overdue", "forecast"])
+@pytest.mark.parametrize("command", ["import", "overdue", "forecast", "reminder"])
 @pytest.mark.parametrize("fails", [False, True])
 def test_owned_connections_close_on_success_and_operation_failure(
     tmp_path, monkeypatch, capsys, command, fails
 ):
     opened = []
     monkeypatch.setattr(cli, "configure_logging", lambda: None)
+    db = tmp_path / "owned.db"
+    if command == "reminder":
+        with closing(Ledger(db)) as ledger:
+            ledger.save_items([Invoice("INV-1", "Fictional Customer", 100, date(2026, 11, 19))])
 
     def fail(*args, **kwargs):
         raise sqlite3.OperationalError("forced database failure")
 
-    def open_ledger(path):
-        ledger = Ledger(path)
+    def open_ledger(path, **kwargs):
+        ledger = Ledger(path, **kwargs)
         opened.append(ledger)
         if fails:
             monkeypatch.setattr(
-                ledger, "save_items" if command == "import" else "invoices_df", fail,
+                ledger,
+                "save_items" if command == "import" else
+                "get_invoice" if command == "reminder" else "invoices_df",
+                fail,
             )
         return ledger
 
     monkeypatch.setattr(cli, "Ledger", open_ledger)
-    args = ["--db", str(tmp_path / "owned.db"), command]
+    args = ["--db", str(db), command]
     if command == "import":
         args.extend(["--invoices", str(DATA / "example/invoices.csv")])
     else:
         args.extend(["--as-of", "2026-11-20"])
         if command == "forecast":
             args.extend(["--cash", "1000"])
+        elif command == "reminder":
+            args.extend(["--invoice-id", "INV-1"])
 
     assert cli.main(args) == (1 if fails else 0)
     assert len(opened) == 1
@@ -305,6 +323,106 @@ def test_owned_connections_close_on_success_and_operation_failure(
         output = capsys.readouterr().out
         assert "Ending cash" not in output
         assert "accepted" not in output
+        assert DRAFT_NOTICE not in output
+
+
+@pytest.mark.parametrize("currency, amount", [("USD", 100), ("EUR", 100), ("GBP", 80)])
+@pytest.mark.usefixtures("restore_logging")
+def test_reminder_cli_uses_shared_drafts_without_http_cache_or_database_writes(
+    tmp_path, monkeypatch, capsys, no_live_http, currency, amount,
+):
+    monkeypatch.chdir(tmp_path)
+    db = tmp_path / "reminders #1?.db"
+    invoice = Invoice(
+        "INV'1", "Fictional Customer", amount, date(2026, 11, 19),
+        currency=currency, expected_date=date(2026, 12, 21),
+    )
+    with closing(Ledger(db)) as ledger:
+        ledger.save_items([invoice, Expense("INV'1", "rent", 50, date(2026, 11, 19))])
+        with ledger.conn:
+            ledger.conn.execute("DROP TABLE exchange_rates")
+    original = db.read_bytes()
+    expected = draft_reminder(invoice, date(2026, 11, 20))
+    args = [
+        "--db", str(db), "reminder", "--invoice-id", "INV'1", "--as-of", "2026-11-20",
+    ]
+
+    for _ in range(2):
+        assert cli.main(args) == 0
+        output = capsys.readouterr()
+        assert output.out == f"{DRAFT_NOTICE}\nSubject: {expected.subject}\n\n{expected.body}\n"
+        assert not output.err
+        assert db.read_bytes() == original
+    no_live_http.assert_not_called()
+
+
+def test_reminder_command_works_in_a_fresh_process_with_original_foreign_values(
+    fx_calculation_db, tmp_path,
+):
+    with closing(Ledger(fx_calculation_db)) as ledger:
+        invoice = ledger.get_invoice("FX-EUR")
+        assert invoice is not None
+        with ledger.conn:
+            ledger.conn.execute("DROP TABLE exchange_rates")
+    original = fx_calculation_db.read_bytes()
+
+    result = _cli(
+        fx_calculation_db, "reminder", "--invoice-id", "FX-EUR",
+        "--as-of", "2026-11-20", cwd=tmp_path,
+    )
+
+    assert result.returncode == 0, result.stderr
+    expected = draft_reminder(invoice, date(2026, 11, 20))
+    assert result.stdout == f"{DRAFT_NOTICE}\nSubject: {expected.subject}\n\n{expected.body}\n"
+    assert "for EUR 100.00," in result.stdout
+    assert not result.stderr
+    assert fx_calculation_db.read_bytes() == original
+
+
+@pytest.mark.parametrize(
+    "selected_id, status, due_date, reason",
+    [
+        ("UNKNOWN", "unpaid", date(2026, 11, 19), "Unknown invoice ID"),
+        ("INV-1", "paid", date(2026, 11, 19), "paid invoices"),
+        ("INV-1", "unpaid", date(2026, 11, 20), "due before as_of"),
+        ("INV-1", "unpaid", date(2026, 11, 21), "due before as_of"),
+    ],
+)
+def test_reminder_invalid_selections_fail_without_partial_drafts(
+    tmp_path, selected_id, status, due_date, reason,
+):
+    db = tmp_path / "reminders.db"
+    with closing(Ledger(db)) as ledger:
+        ledger.save_items([
+            Invoice(
+                "INV-1", "Fictional Customer", 100, due_date, status=status,
+                currency="EUR", paid_date=date(2026, 11, 20) if status == "paid" else None,
+            ),
+        ])
+    original = db.read_bytes()
+
+    result = _cli(
+        db, "reminder", "--invoice-id", selected_id, "--as-of", "2026-11-20", cwd=tmp_path,
+    )
+
+    assert result.returncode == 1
+    assert "Error:" in result.stderr
+    assert reason in result.stderr
+    assert not result.stdout
+    assert db.read_bytes() == original
+
+
+def test_reminder_missing_database_fails_without_creating_it(tmp_path):
+    db = tmp_path / "missing.db"
+
+    result = _cli(
+        db, "reminder", "--invoice-id", "INV-1", "--as-of", "2026-11-20", cwd=tmp_path,
+    )
+
+    assert result.returncode == 1
+    assert "Error:" in result.stderr
+    assert not result.stdout
+    assert not db.exists()
 
 
 @pytest.mark.parametrize("command", ["forecast", "overdue"])
@@ -500,6 +618,7 @@ def test_exact_fx_cli_dashboard_parity_with_same_persisted_snapshot(
         ]) == 0
         terminal = capsys.readouterr()
         assert not terminal.err
+        app.radio(key="destination").set_value("Overview")
         app.slider(key="delay").set_value(delay).run()
         assert not app.exception
         assert not app.error
@@ -508,25 +627,33 @@ def test_exact_fx_cli_dashboard_parity_with_same_persisted_snapshot(
         selected, remainder = terminal.out.split("\nBaseline (delay 0", 1)
         assert f"Ending cash: {metrics['Ending cash']}" in selected
         assert "Ending cash: USD 1,060.00" in remainder.split("\nDaily forecast", 1)[0]
-        assert app.dataframe[1].value.iloc[0]["Ending cash (USD)"] == 1060
-        assert app.dataframe[2].value["amount_usd"].tolist() == [110]
-        assert app.dataframe[3].value["owed"].tolist() == [110]
-        for index, title, following in (
-            (0, "Daily forecast (USD)", "Overdue invoices"),
-            (2, "Overdue invoices", "Overdue totals by customer (USD)"),
-            (3, "Overdue totals by customer (USD)", "Before-window receipts (excluded)"),
+        app.radio(key="destination").set_value("Scenario Lab").run()
+        assert not app.exception
+        assert app.dataframe[0].value.iloc[0]["Ending cash (USD)"] == 1060
+        app.radio(key="destination").set_value("Receivables").run()
+        assert not app.exception
+        assert app.dataframe[0].value["amount_usd"].tolist() == [110]
+        assert app.dataframe[1].value["owed"].tolist() == [110]
+        for destination, index, title, following in (
+            ("Report Details", 0, "Daily forecast (USD)", "Overdue invoices"),
+            ("Receivables", 0, "Overdue invoices", "Overdue totals by customer (USD)"),
+            ("Receivables", 1, "Overdue totals by customer (USD)", "Before-window receipts (excluded)"),
         ):
+            app.radio(key="destination").set_value(destination).run()
+            assert not app.exception
             table = terminal.out.split(f"\n{title}\n", 1)[1].split(f"\n{following}\n", 1)[0].strip()
             assert table == app.dataframe[index].value.to_string(
                 index=False, float_format=lambda value: f"{value:,.2f}",
             ).strip()
+        app.radio(key="destination").set_value("Report Details").run()
+        assert not app.exception
         descriptions = [item.value for item in app.text if item.value.startswith("EUR/USD:")]
         assert len(descriptions) == 1
         assert descriptions[0] in terminal.out
         assert "Source: cache" in descriptions[0]
         if delay == 30:
             assert "FX-EUR: EUR 100.00 (USD 110.00)" in terminal.out
-            assert app.dataframe[4].value[[
+            assert app.dataframe[1].value[[
                 "ID", "Original currency", "Original amount", "Amount (USD)",
             ]].to_dict("records") == [{
                 "ID": "FX-EUR", "Original currency": "EUR",

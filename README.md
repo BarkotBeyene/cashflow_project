@@ -138,6 +138,68 @@ eligible persistent cache rather than repeatedly fetching rates. Conversion
 failure displays an error and removes the previous forecast instead of
 showing stale or partially converted results.
 
+### Application layout
+
+Use the native **Navigate** radio control in the sidebar to switch between
+four focused views. The shared controller still supplies all report results;
+navigation introduces no changes to forecasting or FX arithmetic.
+
+#### Shared application shell
+
+- **Sidebar navigation:** Overview, Scenario Lab, Receivables, and Report Details,
+  in that order. Overview is the initial destination.
+- **Shared forecast inputs:** starting cash (USD), as-of date, forecast horizon,
+  receipt-delay slider, and payment-history toggle remain visible in the sidebar
+  on every destination. Each input has one widget/state owner, not a separate
+  copy per destination. Navigation preserves values and existing demo defaults.
+- **Expandable Settings:** database path, resolved SQLite path, offline toggle,
+  and the one-shot exchange-rate refresh button belong together in the sidebar.
+  Settings is initially collapsed and available from every destination.
+  Refresh remains disabled offline; navigation is not a refresh request.
+- **Main header:** application title and active destination, followed by the
+  reporting currency, selected scenario delay, as-of date, inclusive horizon,
+  history setting, and rate mode. Keep the fictional-demo context visible.
+- **Global notices:** validation, logging, database, import, and conversion
+  errors appear before report content. Rate fallback warnings and the first
+  negative-cash warning remain visible on every destination, not hidden inside
+  Settings   or a details page. Rate warnings describe the current run; a later successful
+  cache-only run does not retain an earlier refresh-failure warning.
+
+#### Report destinations
+
+| Destination | Existing elements assigned here |
+|---|---|
+| **Overview** | Ending cash, minimum cash, minimum date, and first negative date; baseline/scenario balance chart with tooltips, zero-cash reference line, and explanation that only receipt delay differs between the two forecasts. |
+| **Scenario Lab** | A readout/explanation of the shared forecast assumptions and baseline/scenario comparison table, including ending cash, minimum cash, minimum date, and first negative date for each forecast. Users adjust the shared sidebar controls rather than duplicate inputs here. |
+| **Receivables** | Overdue invoice aging and overdue customer totals in USD. Retain the explanation that due-today invoices are not overdue, aging uses stored status, and foreign face values are distinguished from USD equivalents. Eligible-invoice selection, original invoice details, explicit reminder generation, and draft text/download appear here. |
+| **Report Details** | Selected-scenario daily forecast; applied exchange-rate descriptions with exact rates, effective dates, provider, source, UTC retrieval times where applicable, snapshot as-of, and the USD identity/no-rates explanation; before-window receipts, beyond-window items, and overdue-expense disclosures. |
+
+Keep the disclosure explanations with their tables in Report Details: membership
+uses the selected history/delay settings; due dates are contractual; original
+currency labels are preserved; expense face values are positive USD outflows;
+overdue expenses already count on day 0 and must not be subtracted again.
+The chart's zero-cash explanation and warnings must distinguish zero from a
+negative balance.
+
+#### Empty states and failure behavior
+
+- An empty database shows the existing explicit fictional-demo import action,
+  optional-import explanation, and CLI-import guidance instead of report content,
+  regardless of destination. Navigation never imports data automatically.
+- Import warnings and the successful-import count remain global notices.
+- Empty disclosure lists retain an explicit "None" state. Receivables tables
+  with no overdue items should explain that there are no overdue invoices for
+  the selected as-of date; do not imply the whole database is empty.
+- Failed report generation shows its error without stale metrics, tables, or
+  charts on any destination. Technical details may be expandable, but warnings
+  must remain visible and financial disclosures must remain accessible.
+
+All shared input widgets stay mounted when changing destinations, preserving
+their values and the existing demo defaults. Each rerun calculates one report
+through the controller, renders only the selected view, and closes its ledger
+connection. Empty databases still require explicit import, and failed runs
+never display a previously successful report.
+
 ### Expected reference results
 
 With the reference CSVs, as-of **November 20, 2026**, a **30-day horizon**, and
@@ -510,8 +572,8 @@ snapshot through the shared `rate_descriptions` helper without rounding rates.
 
 ### Persistent rate storage
 
-Opening a `Ledger` adds an `exchange_rates` table without changing existing
-invoice or expense records. Each observation is represented by `ExchangeRate`
+Opening a `Ledger` in its default writable mode adds an `exchange_rates` table
+without changing existing invoice or expense records. Each observation is represented by `ExchangeRate`
 in `cashflow/ledger.py`, with source/target currency, effective date, a finite
 positive `Decimal` rate, provider, and a timezone-aware retrieval timestamp.
 
@@ -531,6 +593,182 @@ positive `Decimal` rate, provider, and a timezone-aware retrieval timestamp.
 - Storage methods make no HTTP requests and do not choose fallback rates.
   The caller will apply the seven-day policy when selecting its read range.
   Cached rates alone do not make an otherwise empty cash ledger populated.
+
+## Day 5 reminder contract
+
+The eligibility rules, output shape, and fictional examples below are approved.
+Local generation, the CLI reminder command, and Receivables drafting controls
+are implemented.
+
+`draft_reminder(invoice, as_of)` accepts an original `Invoice` and an explicit
+Python `date`, returning a frozen `ReminderDraft` with `subject` and `body`.
+Pass an invoice loaded from the ledger, not a USD-converted forecast copy.
+Invalid selections raise `ValueError` for the calling interface to display;
+unknown IDs must be rejected when selecting the original invoice. The shared
+`DRAFT_NOTICE` constant supplies the separate draft-only label for interfaces.
+
+```python
+from datetime import date
+
+from cashflow.assistant import DRAFT_NOTICE, draft_reminder
+from cashflow.models import Invoice
+
+invoice = Invoice(
+    "INV-EUR-001", "Fictional Euro Studio", 100, date(2026, 11, 18),
+    currency="EUR",
+)
+draft = draft_reminder(invoice, date(2026, 11, 20))
+print(DRAFT_NOTICE)
+print(draft.subject)
+print(draft.body)
+```
+
+### CLI usage
+
+Select an original invoice by ID and supply the as-of date:
+
+```bash
+python cli.py --db demo.db reminder \
+  --invoice-id INV-001 --as-of 2026-12-09
+python cli.py --db fx-demo.db reminder \
+  --invoice-id FX-EUR-001 --as-of 2026-12-09
+```
+
+The command prints the draft-only notice, subject, and body using the shared
+`draft_reminder` function. It is always local/offline: no `--offline` flag, API
+key, or FX cache is needed. Foreign amounts retain their original denomination.
+No message is sent.
+
+Reminder lookup uses `Ledger(..., read_only=True)` and the parameterized
+`get_invoice(invoice_id)` method. Paid invoices are loaded so they can be
+rejected explicitly rather than mislabeled as unknown. Read-only mode requires
+an existing database, skips schema creation/migration, and forbids database
+writes; it cannot create a missing database or populate the rate cache.
+Default writable ledger behavior for imports and financial reports is unchanged.
+
+Unknown, paid, due-today, and future-due selections return exit code **1** with
+a visible error and no partial draft. Missing required arguments or invalid
+date formats return argparse exit code **2**. A valid draft returns **0**.
+
+### Dashboard usage
+
+Open **Receivables**, select an **Overdue invoice**, and review its original
+amount/currency, customer, contractual due date, as-of date, and days overdue.
+Click **Generate reminder draft** explicitly; selecting an invoice never
+generates a draft automatically. The subject and body are selectable/copyable
+text, with an optional **Download draft (.txt)** containing the draft-only notice.
+Nothing is sent or saved to the ledger.
+
+Drafts are invalidated when the selected invoice, resolved database path, as-of
+date, or any stored invoice details change, including payment status or deletion.
+Invalid inputs, empty databases, and operational failures also clear drafts.
+Changing receipt delay, horizon, starting cash, or the history setting alone
+does not change the draft. Returning to Receivables may require reselecting the
+invoice and generating again; an old draft is never shown for a new selection.
+The shared forecast still requires usable cached rates for foreign invoices
+in offline mode; draft generation itself does not retrieve rates.
+
+### Eligibility and source values
+
+- Select a known invoice whose stored status is `unpaid` and whose contractual
+  due date is strictly before the explicit as-of date.
+- Calculate `days_overdue = (as_of - due_date).days`; it must be positive.
+  Due-today, future-due, paid, and unknown invoices produce an explicit error
+  and no draft, not an empty or partially populated successful result.
+- Eligibility reflects current stored status, not historical status
+  reconstruction. A paid invoice is ineligible even for an earlier as-of date.
+- Use invoice ID, customer, contractual due date, original stored amount,
+  original currency, and as-of date. Supported currencies remain USD, EUR,
+  and GBP, displayed as uppercase codes.
+- Promised receipt dates, payment-history estimates, and receipt-delay
+  scenarios must not affect eligibility, days overdue, or wording.
+- Never use converted USD equivalents for foreign invoice face values.
+  Format the original stored amount in fixed-point notation with at least two
+  decimal places, preserving additional precision when present. For example,
+  USD `0.005` remains `USD 0.005`, not `USD 0.01` or `USD 0.00`.
+- Drafting is deterministic and local, requires no HTTP request, API key, or
+  exchange-rate cache, and changes no invoice, expense, or rate records.
+
+### Output and wording
+
+Return two non-empty plain-text strings: `subject` and `body`. Both interfaces
+must separately display the exact notice **Draft only — not sent.** The notice
+is not part of the email subject or body. Human review is required; generation
+never sends a message.
+
+Subject:
+
+```text
+Payment reminder: invoice {invoice_id}
+```
+
+Body:
+
+```text
+Hello {customer},
+
+Our records show invoice {invoice_id} for {currency} {original_amount}, due on {due_date}, remains unpaid as of {as_of} ({days_overdue} {day_or_days} overdue).
+
+Could you confirm the expected payment date? If payment has already been made, please disregard this reminder.
+
+Thank you.
+```
+
+Dates use `YYYY-MM-DD`. Use `day` for one overdue day and `days` otherwise.
+Do not invent fees, payment instructions, commitments, contact information,
+or sender details. Identical original invoice details and as-of dates must
+produce identical subject/body text in the CLI and dashboard.
+
+### Approved fictional examples
+
+All three examples use as-of **2026-11-20** and stored status `unpaid`.
+Each is shown under the separate **Draft only — not sent.** notice.
+
+**USD**
+
+```text
+Subject: Payment reminder: invoice INV-USD-001
+
+Hello Fictional Harbor Co,
+
+Our records show invoice INV-USD-001 for USD 100.00, due on 2026-11-19, remains unpaid as of 2026-11-20 (1 day overdue).
+
+Could you confirm the expected payment date? If payment has already been made, please disregard this reminder.
+
+Thank you.
+```
+
+**EUR**
+
+```text
+Subject: Payment reminder: invoice INV-EUR-001
+
+Hello Fictional Euro Studio,
+
+Our records show invoice INV-EUR-001 for EUR 100.00, due on 2026-11-18, remains unpaid as of 2026-11-20 (2 days overdue).
+
+Could you confirm the expected payment date? If payment has already been made, please disregard this reminder.
+
+Thank you.
+```
+
+**GBP**
+
+```text
+Subject: Payment reminder: invoice INV-GBP-001
+
+Hello Fictional Sterling Supplies,
+
+Our records show invoice INV-GBP-001 for GBP 80.00, due on 2026-11-17, remains unpaid as of 2026-11-20 (3 days overdue).
+
+Could you confirm the expected payment date? If payment has already been made, please disregard this reminder.
+
+Thank you.
+```
+
+These are specification examples, not records imported automatically.
+Implementation tests must cover these exact outputs, ineligible selections,
+original-value preservation, and independence from forecast timing and FX.
 
 ## Local files
 
@@ -556,6 +794,19 @@ USD 1,000 + (EUR 100 x 1.10) - USD 50 = **USD 1,060**. Delaying the receipt
 beyond the horizon yields **USD 950**, with the excluded invoice disclosed
 as **EUR 100 / USD 110**. These outcomes, USD overdue totals, unchanged original
 invoices, and CLI/dashboard parity use mocked-online and persisted-offline paths.
+
+Reminder regressions cover exact USD/EUR/GBP wording, original amount precision,
+paid/unknown/due-today rejection, explicit generation, source-bound draft
+invalidation, and receipt-delay independence. Direct CLI/dashboard reminder
+parity tests also verify unchanged forecast tables, charts, metrics, aging,
+customer totals, and database bytes, with HTTP blocked.
+
+Run local drafting and related CLI, dashboard, and storage regressions:
+
+```bash
+python -m pytest -q \
+  tests/test_assistant.py tests/test_cli.py tests/test_dashboard.py tests/test_rules.py
+```
 
 Run just the deterministic FX acceptance cases without internet access:
 

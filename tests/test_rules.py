@@ -419,6 +419,28 @@ def exchange_rate():
     )
 
 
+def test_read_only_lookup_preserves_paid_invoice_details_and_prevents_writes(tmp_path):
+    path = tmp_path / "ledger #1?.db"
+    invoice = Invoice(
+        "PAID'1", "Fictional Customer", 100.25, date(2026, 11, 19),
+        status="paid", currency="EUR", issue_date=date(2026, 11, 1),
+        paid_date=date(2026, 11, 20), expected_date=date(2026, 11, 18),
+    )
+    with closing(Ledger(path)) as ledger:
+        ledger.save_items([invoice])
+    original = path.read_bytes()
+
+    with closing(Ledger(path, read_only=True)) as ledger:
+        loaded = ledger.get_invoice("PAID'1")
+        assert loaded is not None
+        assert vars(loaded) == vars(invoice)
+        assert ledger.get_invoice("PAID'1' OR 1=1 --") is None
+        with pytest.raises(sqlite3.OperationalError, match="readonly"):
+            ledger.save_items([Expense("EXP-1", "rent", 50, date(2026, 11, 20))])
+
+    assert path.read_bytes() == original
+
+
 def test_exchange_rates_survive_reopen_and_upgrade_existing_database(
     tmp_path, sample_invoice, sample_expense, exchange_rate
 ):

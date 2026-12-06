@@ -1,4 +1,4 @@
-"""Terminal interface for CSV imports, overdue reporting, and forecasts."""
+"""Terminal interface for CSV imports, overdue reports, forecasts, and reminder drafts."""
 
 import argparse
 import csv
@@ -10,6 +10,7 @@ from datetime import date
 
 import pandas as pd
 
+from cashflow.assistant import DRAFT_NOTICE, draft_reminder
 from cashflow.controller import (
     ForecastResult, InvoiceConversion, OverdueResult, item_disclosures,
     overdue_report, rate_descriptions, run,
@@ -44,6 +45,10 @@ def _parser() -> argparse.ArgumentParser:
 
     aging = commands.add_parser("overdue", help="Show unpaid invoice aging and totals")
     aging.add_argument("--as-of", type=_parse_date, required=True)
+
+    reminder = commands.add_parser("reminder", help="Draft an overdue invoice reminder; never send it")
+    reminder.add_argument("--invoice-id", required=True, help="Original invoice ID")
+    reminder.add_argument("--as-of", type=_parse_date, required=True)
 
     forecast = commands.add_parser("forecast", help="Show a cash forecast and baseline")
     forecast.add_argument("--as-of", type=_parse_date, required=True)
@@ -174,7 +179,7 @@ def main(argv: list[str] | None = None) -> int:
                     f"{rejected_count} rejected"
                 )
         else:
-            with closing(Ledger(args.db)) as ledger:
+            with closing(Ledger(args.db, read_only=args.command == "reminder")) as ledger:
                 if args.command == "overdue":
                     result = overdue_report(
                         ledger, args.as_of, offline=args.offline,
@@ -184,6 +189,14 @@ def main(argv: list[str] | None = None) -> int:
                     _print_rates(result)
                     _print_table("Invoice aging", result["overdue_invoices"])
                     _print_table("Totals by customer (USD)", result["overdue_by_customer"])
+                elif args.command == "reminder":
+                    invoice = ledger.get_invoice(args.invoice_id)
+                    if invoice is None:
+                        raise ValueError(f"Unknown invoice ID: {args.invoice_id}")
+                    draft = draft_reminder(invoice, args.as_of)
+                    print(DRAFT_NOTICE)
+                    print(f"Subject: {draft.subject}\n")
+                    print(draft.body)
                 else:
                     result = run(
                         ledger, args.cash, args.as_of, days=args.days,
