@@ -1,0 +1,103 @@
+.cfc-brand {
+    display: flex;
+    align-items: center;
+    gap: 1rem;
+    margin-bottom: 0.75rem;
+}
+
+.cfc-brand h1 {
+    color: #172b4d;
+    font-size: clamp(1.75rem, 5vw, 2.5rem);
+    line-height: 1.2;
+    margin: 0;
+    padding: 0;
+    overflow-wrap: anywhere;
+}
+
+.cfc-badge {
+    display: grid;
+    place-items: center;
+    flex: 0 0 3.5rem;
+    height: 3.5rem;
+    border-radius: 0.75rem;
+    background: #0f766e;
+    color: #ffffff;
+    font-size: 1.125rem;
+    font-weight: 750;
+    letter-spacing: 0.05em;
+}
+
+:is(.st-key-cfc_shell, .st-key-forecast_controls) {
+    font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+}
+
+:is(.st-key-forecast_controls, .st-key-report_card, .st-key-reminder_card),
+:is(.st-key-cash_position, .st-key-receivables_totals) [data-testid="stMetric"] {
+    background: #ffffff;
+    border-radius: 1rem;
+    box-shadow: 0 2px 10px rgb(23 43 77 / 6%);
+}
+
+:is(.st-key-cash_position, .st-key-receivables_totals) [data-testid="stMetricValue"] :is(div, p) {
+    font-size: clamp(1.5rem, 4vw, 2.25rem);
+    white-space: normal;
+    overflow-wrap: anywhere;
+    overflow: visible;
+    text-overflow: clip;
+}
+
+.st-key-cfc_shell :is([data-testid="stMetricDelta"], [data-testid="stText"]),
+.st-key-cfc_shell [data-testid="stMetricDelta"] :is(div, p) {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+}
+
+.st-key-cash_position [data-testid="stMetricLabel"] p {
+    white-space: normal;
+    overflow-wrap: anywhere;
+}
+
+:is(.st-key-cfc_shell, [data-testid="stSidebar"]) :is(button, input, select, textarea, a):focus-visible {
+    outline: 2px solid #0f766e;
+    outline-offset: 3px;
+}
+
+#vg-tooltip-element.vg-tooltip {
+    pointer-events: none;
+}
+
+/* Vega can leave an inactive tooltip behind after its chart is unmounted. */
+#vg-tooltip-element.vg-tooltip:not(.visible) {
+    display: none;
+}
+
+@media (max-width: 640px) {
+    #vg-tooltip-element.vg-tooltip {
+        /* Vega's inline cursor position can put a wide tooltip off-screen. */
+        left: 1rem !important;
+        top: 1rem !important;
+        max-width: calc(100vw - 2rem);
+    }
+
+    #vg-tooltip-element.vg-tooltip table {
+        width: 100%;
+        table-layout: fixed;
+    }
+
+    #vg-tooltip-element.vg-tooltip table td:is(.key, .value) {
+        display: table-cell;
+        max-width: none;
+        white-space: normal;
+        overflow-wrap: anywhere;
+    }
+
+    .st-key-cfc_shell [data-testid="stHorizontalBlock"] {
+        flex-direction: column;
+    }
+
+    .st-key-cfc_shell [data-testid="stColumn"] {
+        width: 100%;
+        flex: 1 1 100%;
+        min-width: 0;
+    }
+}

@@ -16,6 +16,7 @@ import cli
 from cashflow.assistant import DRAFT_NOTICE, draft_reminder
 from cashflow.controller import overdue_report, run
 from cashflow.ledger import Ledger
+from ui.formatting import format_date, format_money
 from cashflow.models import Expense, Invoice
 
 
@@ -200,45 +201,78 @@ def test_cli_and_dashboard_render_same_persisted_forecast(
     assert terminal.returncode == 0, terminal.stderr
 
     app = AppTest.from_file(str(ROOT / "dashboard.py"), default_timeout=10).run()
+    app.switch_page("ui/pages/data_settings.py").run()
     app.text_input(key="db_path").set_value(str(db))
+    app.run()
+    app.switch_page("ui/pages/cash_forecast.py").run()
     app.number_input(key="cash").set_value(5000.0)
     app.date_input(key="as_of").set_value(date(2026, 11, 20))
     app.number_input(key="days").set_value(30)
     app.slider(key="delay").set_value(delay)
     app.toggle(key="use_history").set_value(use_history)
     app.run()
+    app.switch_page("ui/pages/dashboard_home.py").run()
 
     assert not app.exception
     assert not any(button.key == "import_demo" for button in app.button)
     metrics = {metric.label: metric.value for metric in app.metric}
+    with closing(Ledger(db, read_only=True)) as ledger:
+        summary = run(
+            ledger, 5000, date(2026, 11, 20), days=30, delay=delay,
+            use_history=use_history,
+        )["summary"]
     selected, remainder = terminal.stdout.split("\nBaseline (delay 0", 1)
-    assert f"Ending cash: {metrics['Ending cash']}" in selected
+    assert metrics["Cash as of Nov 20, 2026"] == "$5,000"
+    assert metrics["Net 30-day flow"] == format_money(summary["end"] - 5000)
+    assert metrics["Lowest point"] == (
+        f"{format_money(summary['min'])} on {format_date(summary['min_date'])}"
+    )
+    negative = summary["first_negative_date"]
+    if negative is not None:
+        assert any(
+            f"You may run short on {format_date(negative)}" in item.value for item in app.warning
+        )
+    else:
+        assert any("No shortfall expected" in item.value for item in app.success)
+    assert f"Ending cash: USD {summary['end']:,.2f}" in selected
     assert (
-        f"Minimum cash: {metrics['Minimum cash']} on {metrics['Minimum date']}"
+        f"Minimum cash: USD {summary['min']:,.2f} on {summary['min_date'].isoformat()}"
     ) in selected
-    assert f"First negative date: {metrics['First negative date']}" in selected
+    negative = summary["first_negative_date"]
+    assert (
+        f"First negative date: {negative.isoformat() if negative else 'None within forecast'}"
+    ) in selected
     baseline_text = remainder.split("\nDaily forecast (USD)\n", 1)[0]
-    app.radio(key="destination").set_value("Scenario Lab").run()
+    app.switch_page("ui/pages/cash_forecast.py").run()
     assert not app.exception
     baseline = app.dataframe[0].value.iloc[0]
     assert f"Ending cash: USD {baseline['Ending cash (USD)']:,.2f}" in baseline_text
     assert (
         f"Minimum cash: USD {baseline['Minimum cash (USD)']:,.2f} "
-        f"on {baseline['Minimum date']}"
+        f"on {baseline['Minimum date'].date().isoformat()}"
     ) in baseline_text
-    assert f"First negative date: {baseline['First negative date']}" in baseline_text
+    negative = baseline["First negative date"]
+    assert (
+        f"First negative date: {negative.date().isoformat() if pd.notna(negative) else 'None within forecast'}"
+    ) in baseline_text
 
-    for destination, index, title, following in (
-        ("Report Details", 0, "Daily forecast (USD)", "Overdue invoices"),
-        ("Receivables", 0, "Overdue invoices", "Overdue totals by customer (USD)"),
-        ("Receivables", 1, "Overdue totals by customer (USD)", "Before-window receipts (excluded)"),
+    for page_path, index, title, following in (
+        ("ui/pages/cash_forecast.py", 1, "Daily forecast (USD)", "Overdue invoices"),
+        ("ui/pages/invoices.py", 0, "Overdue invoices", "Overdue totals by customer (USD)"),
+        ("ui/pages/invoices.py", 1, "Overdue totals by customer (USD)", "Before-window receipts (excluded)"),
     ):
-        app.radio(key="destination").set_value(destination).run()
+        app.switch_page(page_path).run()
+        if page_path == "ui/pages/invoices.py":
+            app.selectbox(key="receivables_status_widget").set_value("Overdue").run()
         assert not app.exception
         table = terminal.stdout.split(f"\n{title}\n", 1)[1].split(
             f"\n{following}\n", 1
         )[0].strip()
         displayed = app.dataframe[index].value
+        if "status" in displayed:
+            displayed = displayed.drop(columns="due_status").assign(
+                status=displayed["status"].map(lambda values: values[0]),
+            )
         assert table == displayed.to_string(
             index=False, float_format=lambda value: f"{value:,.2f}"
         ).strip()
@@ -604,10 +638,15 @@ def test_exact_fx_cli_dashboard_parity_with_same_persisted_snapshot(
     assert fx_calculation_request.call_count == (1 if online_seed else 0)
     fx_calculation_request.side_effect = AssertionError("both interfaces must reuse saved rates")
     app = AppTest.from_file(str(ROOT / "dashboard.py"), default_timeout=10).run()
+    app.switch_page("ui/pages/data_settings.py").run()
     app.text_input(key="db_path").set_value(str(fx_calculation_db))
+    app.toggle(key="offline").set_value(True)
+    app.run()
+    app.switch_page("ui/pages/cash_forecast.py").run()
+    app.date_input(key="as_of").set_value(date(2026, 11, 20))
     app.number_input(key="cash").set_value(1000.0)
     app.toggle(key="use_history").set_value(False)
-    app.toggle(key="offline").set_value(True)
+    app.run()
     capsys.readouterr()
 
     for delay, expected_end in ((0, 1060), (30, 950)):
@@ -618,34 +657,42 @@ def test_exact_fx_cli_dashboard_parity_with_same_persisted_snapshot(
         ]) == 0
         terminal = capsys.readouterr()
         assert not terminal.err
-        app.radio(key="destination").set_value("Overview")
+        app.switch_page("ui/pages/cash_forecast.py").run()
         app.slider(key="delay").set_value(delay).run()
+        app.switch_page("ui/pages/dashboard_home.py").run()
         assert not app.exception
         assert not app.error
         metrics = {metric.label: metric.value for metric in app.metric}
-        assert metrics["Ending cash"] == f"USD {expected_end:,.2f}"
+        assert metrics["Cash as of Nov 20, 2026"] == "$1,000"
+        assert metrics["Net 30-day flow"] == format_money(expected_end - 1000)
         selected, remainder = terminal.out.split("\nBaseline (delay 0", 1)
-        assert f"Ending cash: {metrics['Ending cash']}" in selected
+        assert f"Ending cash: USD {expected_end:,.2f}" in selected
         assert "Ending cash: USD 1,060.00" in remainder.split("\nDaily forecast", 1)[0]
-        app.radio(key="destination").set_value("Scenario Lab").run()
+        app.switch_page("ui/pages/cash_forecast.py").run()
         assert not app.exception
         assert app.dataframe[0].value.iloc[0]["Ending cash (USD)"] == 1060
-        app.radio(key="destination").set_value("Receivables").run()
+        app.switch_page("ui/pages/invoices.py").run()
+        app.selectbox(key="receivables_status_widget").set_value("Overdue").run()
         assert not app.exception
         assert app.dataframe[0].value["amount_usd"].tolist() == [110]
         assert app.dataframe[1].value["owed"].tolist() == [110]
-        for destination, index, title, following in (
-            ("Report Details", 0, "Daily forecast (USD)", "Overdue invoices"),
-            ("Receivables", 0, "Overdue invoices", "Overdue totals by customer (USD)"),
-            ("Receivables", 1, "Overdue totals by customer (USD)", "Before-window receipts (excluded)"),
+        for page_path, index, title, following in (
+            ("ui/pages/cash_forecast.py", 1, "Daily forecast (USD)", "Overdue invoices"),
+            ("ui/pages/invoices.py", 0, "Overdue invoices", "Overdue totals by customer (USD)"),
+            ("ui/pages/invoices.py", 1, "Overdue totals by customer (USD)", "Before-window receipts (excluded)"),
         ):
-            app.radio(key="destination").set_value(destination).run()
+            app.switch_page(page_path).run()
             assert not app.exception
             table = terminal.out.split(f"\n{title}\n", 1)[1].split(f"\n{following}\n", 1)[0].strip()
-            assert table == app.dataframe[index].value.to_string(
+            displayed = app.dataframe[index].value
+            if "status" in displayed:
+                displayed = displayed.drop(columns="due_status").assign(
+                    status=displayed["status"].map(lambda values: values[0]),
+                )
+            assert table == displayed.to_string(
                 index=False, float_format=lambda value: f"{value:,.2f}",
             ).strip()
-        app.radio(key="destination").set_value("Report Details").run()
+        app.switch_page("ui/pages/cash_forecast.py").run()
         assert not app.exception
         descriptions = [item.value for item in app.text if item.value.startswith("EUR/USD:")]
         assert len(descriptions) == 1
@@ -653,7 +700,7 @@ def test_exact_fx_cli_dashboard_parity_with_same_persisted_snapshot(
         assert "Source: cache" in descriptions[0]
         if delay == 30:
             assert "FX-EUR: EUR 100.00 (USD 110.00)" in terminal.out
-            assert app.dataframe[1].value[[
+            assert app.dataframe[2].value[[
                 "ID", "Original currency", "Original amount", "Amount (USD)",
             ]].to_dict("records") == [{
                 "ID": "FX-EUR", "Original currency": "EUR",
